@@ -978,6 +978,7 @@ public:
     std::string ghostSummary() const;
     void syncInterpolationVariables();
     void preloadDemoShapes();
+    void preloadWhileLoading();
     // Player/Item::unpackUpdate: the connection's round trip in 1/64 s units, capped at the class's
     // maxLatencyTicks variable (0 by default: no compensation).
     int latencyTicks(const char* maxTicksVariable) const;
@@ -1407,6 +1408,7 @@ private:
     bool demoJetHeld = false; // Space key held (fast-forward indicator)
     float demoStepFeedbackTime = 0.0f;
     std::unordered_map<std::string, DTSShape> demoShapeCache;
+    std::unordered_set<std::string> preloadTried; // shapes preloadWhileLoading has seen on this connection
     DTSShape testShape;
     bool testShapeLoaded = false;
     bool demoFastForward = false;

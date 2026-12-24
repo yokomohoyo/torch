@@ -26,6 +26,8 @@
 #include <cstring>
 #include <cctype>
 #include <vector>
+#include <atomic>
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <climits>
@@ -788,6 +790,20 @@ void TerrainBlock::appendTrianglesInRect(float minX, float minZ, float maxX, flo
     }
 }
 
+// Runs row(0) to row(count - 1) on several threads. Rows must not depend on
+// each other's results.
+static void parallelRows(int count, const std::function<void(int)>& row) {
+    std::atomic<int> next{0};
+    const auto work = [&] { for (int r; (r = next.fetch_add(1)) < count;) row(r); };
+    std::vector<std::thread> helpers;
+    unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    try {
+        for (unsigned i = 1; i < threads; ++i) helpers.emplace_back(work);
+    } catch (const std::system_error&) {}  // fewer helpers, same result
+    work();
+    for (std::thread& helper : helpers) helper.join();
+}
+
 void TerrainBlock::bakeLightmap(const std::function<bool(const Point3F&)>& occludedByInterior) {
     // Generate a 512x512 terrain lightmap (2 px per terrain square) with smooth
     // bilinearly-sampled normals and ray-marched self-shadowing, matching the
@@ -876,7 +892,7 @@ void TerrainBlock::bakeLightmap(const std::function<bool(const Point3F&)>& occlu
     // one geometric visibility sample, then supersample only texels that
     // straddle a shadow boundary. This avoids shadow-map acne and removes the
     // stair-stepped edges produced by one binary sample per lightmap texel.
-    for (int lr = 0; lr < LM; lr++) {
+    parallelRows(LM, [&](int lr) {
         for (int lc = 0; lc < LM; lc++) {
             const size_t index = (size_t)lr * LM + lc;
             if (unshadowed[index] == 0) continue;
@@ -885,7 +901,7 @@ void TerrainBlock::bakeLightmap(const std::function<bool(const Point3F&)>& occlu
             visible[index] = sampleShadow(col, row, hAt(col, row)) > 0.0f ? 1 : 0;
             if (!visible[index]) lm[index] = 0;
         }
-    }
+    });
 
     constexpr int edgeSamples = 4;
     auto isShadowEdge = [&](int lc, int lr) {
@@ -904,7 +920,7 @@ void TerrainBlock::bakeLightmap(const std::function<bool(const Point3F&)>& occlu
         return false;
     };
 
-    for (int lr = 0; lr < LM; lr++) {
+    parallelRows(LM, [&](int lr) {
         for (int lc = 0; lc < LM; lc++) {
             const size_t index = (size_t)lr * LM + lc;
             if (unshadowed[index] == 0 || !isShadowEdge(lc, lr)) continue;
@@ -921,7 +937,7 @@ void TerrainBlock::bakeLightmap(const std::function<bool(const Point3F&)>& occlu
             lm[index] = (uint8_t)((unshadowed[index] * litSamples) /
                                   (edgeSamples * edgeSamples));
         }
-    }
+    });
     // Store as an RGBA texture (R channel holds intensity)
     std::vector<uint8_t> rgba(LM * LM * 4);
     for (int i = 0; i < LM * LM; i++) { rgba[i*4+0] = lm[i]; rgba[i*4+1] = lm[i]; rgba[i*4+2] = lm[i]; rgba[i*4+3] = 255; }

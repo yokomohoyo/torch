@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <fnmatch.h>
 #include <strings.h>
 #include <chrono>
@@ -20,10 +21,26 @@ struct FileSystem::Impl {
     std::vector<std::string> searchPaths;
 };
 
+// Most lookups miss: a texture name is tried with many suffixes in every search
+// path before the archives. One call answers that; the path checks cost many.
+static bool present(const std::string& path) { return access(path.c_str(), F_OK) == 0; }
+
+// Windows ignores case, so there the exact path finds what the case-insensitive
+// walk would.
+#ifdef _WIN32
+static constexpr bool caseSensitiveFiles = false;
+#else
+static constexpr bool caseSensitiveFiles = true;
+#endif
+
 // Resolve every path component, not just the leaf. Extracted T2 trees retain
 // the archive's case, while Linux lookups are case-sensitive.
 static bool resolveExtractedPath(const std::string& root, const char* logical,
                                  std::string& resolved) {
+    if (!caseSensitiveFiles) {
+        resolved = root + "/" + logical;
+        return present(resolved);
+    }
     fs::path current(root);
     for (const auto& component : fs::path(logical)) {
         const std::string wanted = component.string();
@@ -33,9 +50,6 @@ static bool resolveExtractedPath(const std::string& root, const char* logical,
             current = exact;
             continue;
         }
-#ifdef _WIN32
-        return false;  // lookups already ignore case; listing the directory cannot find more
-#endif
         std::vector<std::string> matches;
         for (fs::directory_iterator it(current, error), end; !error && it != end; it.increment(error)) {
             const std::string candidate = it->path().filename().string();
@@ -156,7 +170,7 @@ bool FileSystem::readFile(const char* path, std::vector<uint8_t>& data) {
     // repaired native asset override the copy in a VL2 without conversions.
     for (auto& p : impl->searchPaths) {
         std::string full = p + "/" + path;
-        if (!TorchPath::staysWithinRoot(p.c_str(), full.c_str())) continue;
+        if (!present(full) || !TorchPath::staysWithinRoot(p.c_str(), full.c_str())) continue;
         std::ifstream f(full, std::ios::binary);
         if (f) {
             f.seekg(0, std::ios::end);
@@ -169,7 +183,7 @@ bool FileSystem::readFile(const char* path, std::vector<uint8_t>& data) {
 
     // Case-insensitive fallback: T2 content mixes naming conventions and
     // Linux is case-sensitive. Resolve intermediate directories too.
-    for (auto& p : impl->searchPaths) {
+    if (caseSensitiveFiles) for (auto& p : impl->searchPaths) {
         std::string real;
         if (resolveExtractedPath(p, path, real) &&
             TorchPath::staysWithinRoot(p.c_str(), real.c_str())) {
@@ -334,9 +348,9 @@ bool FileSystem::fileExists(const char* path) const {
     if (!TorchPath::isSafeLogicalPath(path)) return false;
     if (originalOnly && !TorchAssets::isOriginalRuntimePath(path)) return false;
     for (auto& p : impl->searchPaths)
-        if (TorchPath::staysWithinRoot(p.c_str(), (p + "/" + path).c_str()) &&
+        if (present(p + "/" + path) && TorchPath::staysWithinRoot(p.c_str(), (p + "/" + path).c_str()) &&
             fs::is_regular_file(p + "/" + path)) return true;
-    for (auto& p : impl->searchPaths) {
+    if (caseSensitiveFiles) for (auto& p : impl->searchPaths) {
         std::string real;
         if (resolveExtractedPath(p, path, real) &&
             TorchPath::staysWithinRoot(p.c_str(), real.c_str()) && fs::is_regular_file(real))

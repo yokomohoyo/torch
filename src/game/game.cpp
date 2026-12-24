@@ -15978,9 +15978,10 @@ DTSShape* Game::getOrLoadDemoShape(const std::string& className, const std::stri
     // First try datablock InstanceName lookup (from .cs scripts + .mis)
     std::string dbShapePath;
     if (!datablockInstance.empty()) {
-        auto dbIt = w->datablockShapes.find(datablockInstance);
-        if (dbIt != w->datablockShapes.end()) dbShapePath = dbIt->second;
-        else dbShapePath = datablockInstance;
+        dbShapePath = datablockInstance;
+        if (w)
+            if (auto dbIt = w->datablockShapes.find(datablockInstance); dbIt != w->datablockShapes.end())
+                dbShapePath = dbIt->second;
     }
     const char* path = dbShapePath.empty() ? nullptr : dbShapePath.c_str();
     if (!path) {
@@ -16537,6 +16538,7 @@ void Game::tickLiveClient(float dt) {
     // run it; keep the connection fed once a whole tick is overdue.
     if (liveMoveClock >= 0.064f) generateLiveMoves();
     if (!demoPlaying) pumpLiveClient();
+    if (!demoPlaying) preloadWhileLoading();
     // GameProcess::advanceTime: the HUD targets follow their objects.
     HUDTargetList::update((uint32_t)(SimState::simTime() * 1000.0), [this](int targetId, float out[3]) {
         return isClientTargetVisible(targetId) && targetBoxCenter(targetId, out);
@@ -16910,6 +16912,47 @@ void Game::syncInterpolationVariables() {
     PlayerPrediction::MaxPredictionTicks = std::clamp(atoi(con.getStringVariable("$Player::maxPredictionTicks", "30")), 1, 30);
 }
 
+// The ghost class whose shape a datablock names: the datablock class without its "Data" suffix. Empty for
+// players (loaded once per skin) and datablocks without a shape of their own.
+template <class DataBlock>
+static std::string preloadGhostClass(const DataBlock& data) {
+    if (data.decoded.isPlayerData || data.decoded.shapeFile.empty()) return {};
+    std::string ghostClass = data.className;
+    if (ghostClass.size() > 4 && ghostClass.compare(ghostClass.size() - 4, 4, "Data") == 0)
+        ghostClass.resize(ghostClass.size() - 4);
+    return ghostClass.find("Image") != std::string::npos ? std::string() : ghostClass;
+}
+
+// Joining a server: loads shapes a few at a time while its datablocks and ghosts arrive and the loading screen
+// still draws. preloadDemoShapes then finds most of them cached instead of stopping the game for all of them.
+void Game::preloadWhileLoading() {
+    if (!demoParser) return;
+    const auto& block = demoParser->getInitialBlock();
+    if (block.dataBlockHeaders.empty()) { preloadTried.clear(); return; }
+    const double deadline = Timer::now() + 0.010;
+    for (const auto& [dbId, path] : block.datablockWeaponShapes) {
+        if (!preloadTried.insert("weapon\n" + path).second) continue;
+        demoWeaponShape(normalizeShapePath(path).c_str());
+        if (Timer::now() >= deadline) return;
+    }
+    // These take animations from TSShapeConstructor datablocks, which can come later in the stream.
+    if (block.dataBlockHeaders.back().index + 1 < block.dataBlockHeaders.back().total) return;
+    std::set<std::string> skins;
+    for (const auto& [id, target] : demoParser->getTargets())
+        if (!target.skin.empty()) skins.insert(target.skin);
+    for (const auto& [id, data] : block.dataBlocks) {
+        if (data.decoded.shapeFile.empty()) continue;
+        const std::string ghostClass = data.decoded.isPlayerData ? "Player" : preloadGhostClass(data);
+        if (ghostClass.empty()) continue;
+        const std::string shapeRef = normalizeShapePath(data.decoded.shapeFile);
+        for (const std::string& skin : data.decoded.isPlayerData ? skins : std::set<std::string>{""}) {
+            if (!preloadTried.insert(ghostClass + "\n" + shapeRef + "\n" + skin).second) continue;
+            getOrLoadDemoShape(ghostClass, skin, shapeRef);
+            if (Timer::now() >= deadline) return;
+        }
+    }
+}
+
 // Loads what the first frames of a match would otherwise load mid-draw: every mounted-image shape, and each
 // player armor in each skin the targets use. A hitch at first sight of a new player became a pause at load.
 void Game::preloadDemoShapes() {
@@ -16928,15 +16971,11 @@ void Game::preloadDemoShapes() {
         for (const std::string& skin : skins)
             if (getOrLoadDemoShape("Player", skin, shapeRef)) ++players;
     }
-    // Every other shape a ghost can show (turrets, vehicles, items, statics,
-    // beacons): ghost class is the datablock class without its "Data" suffix.
+    // Every other shape a ghost can show (turrets, vehicles, items, statics, beacons).
     size_t others = 0;
     for (const auto& [id, data] : block.dataBlocks) {
-        if (data.decoded.isPlayerData || data.decoded.shapeFile.empty()) continue;
-        std::string ghostClass = data.className;
-        if (ghostClass.size() > 4 && ghostClass.compare(ghostClass.size() - 4, 4, "Data") == 0)
-            ghostClass.resize(ghostClass.size() - 4);
-        if (ghostClass.empty() || ghostClass.find("Image") != std::string::npos) continue;
+        const std::string ghostClass = preloadGhostClass(data);
+        if (ghostClass.empty()) continue;
         if (getOrLoadDemoShape(ghostClass, "", normalizeShapePath(data.decoded.shapeFile))) ++others;
     }
     Console::instance().printf(LogLevel::Info, "Preloaded %zu weapon, %zu player and %zu other shapes in %.0f ms", weapons,
