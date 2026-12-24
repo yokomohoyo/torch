@@ -4373,6 +4373,72 @@ int main() {
         assert(providerEngine.deleteScriptObject("TickControlled"));
     }
     {
+        // Speed cheats: a client gets one move per server tick however many
+        // it sends, late moves still run, and move values stop at full speed.
+        struct CountingActor : GameBase {
+            int processed = 0;
+            void processMove(const ClientMoveIn*) override { ++processed; }
+        };
+        utilityScript->execute("new SimObject(PacedActor); new GameConnection(PacedClient);");
+        auto* actorScript = providerEngine.findObject("PacedActor");
+        auto actor = std::make_shared<CountingActor>();
+        actorScript->engine = actor;
+        actor->script = actorScript;
+        auto* server = EngineObjects::get<GameConnection>("PacedClient");
+        assert(server);
+        server->setControlObject(providerEngine.objectKey(actorScript));
+        GameConnection client;
+        client.isServer = false;
+        client.deliver = [&](const std::vector<uint8_t>& p) { server->receivePacket(p.data(), p.size()); };
+        double now = 1.0, sendTime = 5000.0;
+        SimState::advanceServer(now);
+        actor->processed = 0;
+        server->moveAllowance = 0.0;
+        auto tick = [&] { SimState::advanceServer(now += SimState::TickSeconds + 1e-7); };
+        // Eight moves for every tick: about a hundred run, not eight hundred.
+        for (int i = 0; i < 100; ++i) {
+            for (int k = 0; k < 8; ++k) server->moves.push_back(ClientMoveIn{});
+            tick();
+        }
+        assert(actor->processed >= 100 && actor->processed <= 101);
+        assert(server->moves.size() <= 4);
+        // One per tick: every move runs, and none is left waiting.
+        server->moves.clear();
+        server->moveAllowance = 0.0;
+        actor->processed = 0;
+        for (int i = 0; i < 100; ++i) { server->moves.push_back(ClientMoveIn{}); tick(); }
+        assert(actor->processed == 100 && server->moves.empty());
+        // Twenty ticks of silence, then the twenty late moves: all run.
+        actor->processed = 0;
+        for (int i = 0; i < 20; ++i) tick();
+        for (int i = 0; i < 20; ++i) server->moves.push_back(ClientMoveIn{});
+        tick();
+        assert(actor->processed == 20 && server->moves.empty());
+        // The server stalls for twenty ticks: no waiting move is dropped.
+        server->moveAllowance = 0.0;
+        actor->processed = 0;
+        for (int i = 0; i < 20; ++i) server->moves.push_back(ClientMoveIn{});
+        SimState::advanceServer(now += 20 * SimState::TickSeconds + 1e-7);
+        assert(actor->processed == 20 && server->moves.empty());
+        // Values above 32 are cut to full speed as they arrive, and a client
+        // without a control object cannot fill the queue without end.
+        server->setControlObject({});
+        for (int packet = 0; packet < 10; ++packet) {
+            client.moves.clear();
+            for (int i = 0; i < 30; ++i) {
+                ClientMoveIn fast;
+                fast.x = fast.y = fast.z = 63;
+                client.moves.push_back(fast);
+            }
+            client.checkPacketSend(sendTime += 1000.0);
+            client.lastMoveAck += 30;
+        }
+        assert(server->moves.size() == (size_t)GameConnection::MaxMoveQueueSize + 1);
+        for (const auto& move : server->moves) assert(move.x == 32 && move.y == 32 && move.z == 32);
+        assert(providerEngine.deleteScriptObject("PacedClient"));
+        assert(providerEngine.deleteScriptObject("PacedActor"));
+    }
+    {
         // A trigger callback can delete both itself and another overlapping
         // trigger. The remaining candidate list must not contain live pointers.
         utilityScript->execute("datablock TriggerData(DeleteTriggerData) {};"

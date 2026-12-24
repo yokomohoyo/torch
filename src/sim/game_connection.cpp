@@ -677,6 +677,27 @@ bool GameConnection::pushMove(const ClientMoveIn& move) {
     return true;
 }
 
+namespace {
+constexpr size_t MaxWaitingMoves = 4;
+// A hair above one, so a client whose clock runs slightly fast, or that got
+// ahead while the server stalled, does not stay a few moves behind for good.
+constexpr double MovesPerTick = 1.0 + 1.0 / 1024.0;
+} // namespace
+
+void GameConnection::earnMove() {
+    moveAllowance = std::min(moveAllowance + MovesPerTick, (double)(MaxMoveQueueSize + 1));
+}
+
+bool GameConnection::spendMove() {
+    if (moveAllowance < 1.0) return false;
+    moveAllowance -= 1.0;
+    return true;
+}
+
+void GameConnection::dropExcessMoves() {
+    while (moves.size() > MaxWaitingMoves) moves.pop_front();
+}
+
 // NetConnection::eventWritePacket.
 void GameConnection::writeEvents(TorqueBitWriter& w, std::vector<std::shared_ptr<NetEventOut>>& sent) {
     const bool trace = isServer && std::getenv("TORCH_NET_TRACE") != nullptr;
@@ -855,15 +876,19 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
         if (stream.readFlag()) move.yaw = (int16_t)stream.readUnsigned(16);
         if (stream.readFlag()) move.pitch = (int16_t)stream.readUnsigned(16);
         if (stream.readFlag()) move.roll = (int16_t)stream.readUnsigned(16);
-        move.x = (int)stream.readUnsigned(6);
-        move.y = (int)stream.readUnsigned(6);
-        move.z = (int)stream.readUnsigned(6);
+        // Six bits hold up to 63, but 32 is full speed.
+        move.x = std::min((int)stream.readUnsigned(6), 32);
+        move.y = std::min((int)stream.readUnsigned(6), 32);
+        move.z = std::min((int)stream.readUnsigned(6), 32);
         move.freeLook = stream.readFlag();
         for (bool& trigger : move.trigger) trigger = stream.readFlag();
         if ((int)i < skip) continue;
         move.id = start + i;
         moves.push_back(move);
         ++lastMoveAck;
+        // A client never has more than this unacknowledged; without a
+        // control object nothing would take them off the queue.
+        if (moves.size() > MaxMoveQueueSize + 1) moves.pop_front();
     }
     // The client's fov, a degree at a time; forced back if it is not valid.
     if (stream.readFlag()) {

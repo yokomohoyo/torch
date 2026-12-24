@@ -167,6 +167,14 @@ public:
     // server's acknowledgement (mLastMoveAck = mFirstMoveIndex).
     uint32_t lastMoveAck = 0;
     std::deque<ClientMoveIn> moves;
+    // Server: how many moves the client may still have run. Each tick earns
+    // one, so a client cannot live faster than the server's clock; unused
+    // ones are kept (up to a full client queue) for moves that arrive late.
+    double moveAllowance = 0.0;
+    void earnMove();
+    bool spendMove();
+    // Drops the oldest moves of a client that stays ahead of the clock.
+    void dropExcessMoves();
     std::map<uint32_t, double> sendTimeInFlight; // packet sequence -> send time (ms)
     // GameConnection::getMoveList: called as the control object ticks; an
     // AIConnection makes its move here.

@@ -75,9 +75,10 @@ void advanceServer(double now) {
     if (lastTick < 0.0 || now < lastTick) lastTick = now;
     while (now - lastTick >= TickSeconds) {
         ServerTargets::tickSensorState();
-        EngineObjects::forEachTicking([](EngineObject& object) {
+        const bool caughtUp = now - lastTick < 2 * TickSeconds;
+        EngineObjects::forEachTicking([caughtUp](EngineObject& object) {
             // ProcessList::advanceObjects: an object its client controls
-            // ticks once for each pending move.
+            // ticks once for each pending move its client has time for.
             auto* base = dynamic_cast<GameBase*>(&object);
             auto* connection = base && !base->controllingClient.empty()
                 ? EngineObjects::get<GameConnection>(base->controllingClient) : nullptr;
@@ -87,6 +88,7 @@ void advanceServer(double now) {
                 const std::string objectId = std::to_string(object.script->id);
                 const std::string connectionId = std::to_string(connection->script->id);
                 auto connectionState = connection->script->engine;
+                connection->earnMove();
                 connection->getMoveList();
                 // Move generation and processMove can delete either endpoint
                 // or transfer control. Do not dispatch further moves afterward.
@@ -96,11 +98,12 @@ void advanceServer(double now) {
                     return actor && actor->engine.get() == base && client && client->engine.get() == connection &&
                            !base->controllingClient.empty() && connection->controlObject() == engine.objectKey(actor);
                 };
-                while (stillControlled() && !connection->moves.empty()) {
+                while (stillControlled() && !connection->moves.empty() && connection->spendMove()) {
                     const ClientMoveIn move = connection->moves.front();
                     connection->moves.pop_front();
                     base->processMove(&move);
                 }
+                if (caughtUp && stillControlled()) connection->dropExcessMoves();
                 return;
             }
             object.processTick();
