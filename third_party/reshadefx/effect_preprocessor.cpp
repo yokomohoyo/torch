@@ -15,6 +15,16 @@
 	#define u8path(p) path(p)
 	#define u8string() string()
 #endif
+#ifdef _WIN32
+	#include <share.h>
+#endif
+
+// u8string() returns std::u8string in C++20
+static std::string utf8(const std::filesystem::path &path)
+{
+	const auto text = path.u8string();
+	return std::string(text.begin(), text.end());
+}
 
 enum op_type
 {
@@ -155,7 +165,7 @@ bool reshadefx::preprocessor::append_string(std::string source_code, const std::
 	// Give this push a name, so that lexer location starts at a new line
 	// This is necessary in case this string starts with a preprocessor directive, since the lexer only reports those as such if they appear at the beginning of a new line
 	// But without a name, the lexer location is set to the last token location, which most likely will not be at the start of the line
-	push(std::move(source_code), path.empty() ? "unknown" : path.u8string());
+	push(std::move(source_code), path.empty() ? "unknown" : utf8(path));
 	parse();
 
 	return _errors.find(": preprocessor error: ", errors_offset) == std::string::npos;
@@ -739,7 +749,7 @@ void reshadefx::preprocessor::parse_include()
 			if (std::filesystem::exists(file_path = include_path / file_name, ec))
 				break;
 
-	const std::string file_path_string = file_path.u8string();
+	const std::string file_path_string = utf8(file_path);
 
 	// Detect recursive include and abort to avoid infinite loop
 	if (std::find_if(_input_stack.begin(), _input_stack.end(),
@@ -758,7 +768,7 @@ void reshadefx::preprocessor::parse_include()
 	else
 	{
 		if (!read_file(file_path, input))
-			return error(keyword_location, "could not open included file '" + file_name.u8string() + '\'');
+			return error(keyword_location, "could not open included file '" + utf8(file_name) + '\'');
 
 		_file_cache.emplace(file_path_string, input);
 	}
@@ -1121,25 +1131,25 @@ bool reshadefx::preprocessor::evaluate_identifier_as_macro()
 	if (_token.literal_as_string == "__FILE_STEM__")
 	{
 		const std::filesystem::path file_stem = std::filesystem::u8path(_token.location.source).stem();
-		push(escape_string(file_stem.u8string()));
+		push(escape_string(utf8(file_stem)));
 		return true;
 	}
 	if (_token.literal_as_string == "__FILE_STEM_HASH__")
 	{
 		const std::filesystem::path file_stem = std::filesystem::u8path(_token.location.source).stem();
-		push(std::to_string(std::hash<std::string>()(file_stem.u8string()) & 0xFFFFFFFF));
+		push(std::to_string(std::hash<std::string>()(utf8(file_stem)) & 0xFFFFFFFF));
 		return true;
 	}
 	if (_token.literal_as_string == "__FILE_NAME__")
 	{
 		const std::filesystem::path file_name = std::filesystem::u8path(_token.location.source).filename();
-		push(escape_string(file_name.u8string()));
+		push(escape_string(utf8(file_name)));
 		return true;
 	}
 	if (_token.literal_as_string == "__FILE_NAME_HASH__")
 	{
 		const std::filesystem::path file_name = std::filesystem::u8path(_token.location.source).filename();
-		push(std::to_string(std::hash<std::string>()(file_name.u8string()) & 0xFFFFFFFF));
+		push(std::to_string(std::hash<std::string>()(utf8(file_name)) & 0xFFFFFFFF));
 		return true;
 	}
 

@@ -23,6 +23,24 @@ add_compile_options(
     -Wno-missing-field-initializers
 )
 
+if(WIN32)
+    # POSIX calls for Windows: headers that shadow the Unix ones, plus one
+    # source file that sees the real Winsock instead.
+    add_library(torch_win32 STATIC compat/win32/win32_compat.cpp)
+    target_compile_options(torch_win32 PRIVATE -Wno-error)
+    target_link_libraries(torch_win32 PUBLIC ws2_32 bcrypt)
+    target_link_options(torch_win32 INTERFACE
+        -static-libgcc -static-libstdc++ -Wl,--undefined=__wrap_read
+        -Wl,--wrap=close,--wrap=read,--wrap=write,--wrap=open,--wrap=rename,--wrap=atof,--wrap=strtod,--wrap=strtof)
+    set(TORCH_WIN32_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/compat/win32/include)
+    target_include_directories(torch_win32 INTERFACE ${TORCH_WIN32_INCLUDE})
+    target_compile_options(torch_win32 INTERFACE -Wa,-mbig-obj
+        $<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${TORCH_WIN32_INCLUDE}/torch_posix.h>)
+    target_compile_definitions(torch_win32 INTERFACE _USE_MATH_DEFINES)
+    link_directories(${TORCH_WIN_LIBS}/lib)
+    link_libraries(torch_win32)
+endif()
+
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
@@ -57,7 +75,7 @@ function(torch_link_engine_dependencies target)
         PkgConfig::LIBZIP
         ${GSM_LIBRARY}
         m
-        dl
+        $<$<NOT:$<PLATFORM_ID:Windows>>:dl>
     )
     if(FFMPEG_FOUND)
         target_compile_definitions(${target} PRIVATE TORCH_HAVE_FFMPEG=1)

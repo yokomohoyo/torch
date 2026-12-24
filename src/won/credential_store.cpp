@@ -280,7 +280,7 @@ bool writeEntries(const std::filesystem::path& dir, const std::filesystem::path&
     if (!std::filesystem::exists(dir, ec)) {
         std::filesystem::create_directories(dir, ec);
         if (ec) return false;
-        chmod(dir.c_str(), 0700);
+        chmod(dir.string().c_str(), 0700);
     }
     if (entries.empty()) {
         std::filesystem::remove(path, ec);
@@ -290,7 +290,7 @@ bool writeEntries(const std::filesystem::path& dir, const std::filesystem::path&
     for (const auto& [user, password] : entries) body << "v1\t" << user << '\t' << base64Encode(password) << '\n';
     const std::string text = body.str();
     const std::filesystem::path temp = path.string() + ".tmp." + std::to_string(getpid());
-    const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    const int fd = open(temp.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     size_t done = 0;
     bool ok = true;
@@ -302,8 +302,8 @@ bool writeEntries(const std::filesystem::path& dir, const std::filesystem::path&
     }
     ok = ok && fsync(fd) == 0;
     close(fd);
-    if (!ok || rename(temp.c_str(), path.c_str()) != 0) {
-        unlink(temp.c_str());
+    if (!ok || rename(temp.string().c_str(), path.string().c_str()) != 0) {
+        unlink(temp.string().c_str());
         return false;
     }
     return true;
@@ -327,8 +327,8 @@ std::optional<std::string> CredentialStore::fileLoad(const std::string& user) {
     if (fileDir_.empty()) return std::nullopt;
     const std::filesystem::path path = std::filesystem::path(fileDir_) / "credentials";
     struct stat st {};
-    if (stat(path.c_str(), &st) != 0) return std::nullopt;
-    if (st.st_mode & (S_IRWXG | S_IRWXO)) chmod(path.c_str(), 0600);  // tighten a loosened file before using it
+    if (stat(path.string().c_str(), &st) != 0) return std::nullopt;
+    if (st.st_mode & (S_IRWXG | S_IRWXO)) chmod(path.string().c_str(), 0600);  // tighten a loosened file before using it
     const std::string key = hexEncode(user);
     for (const auto& [entryUser, password] : readEntries(path))
         if (entryUser == key && validPassword(password)) return password;

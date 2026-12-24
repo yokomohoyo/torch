@@ -33,6 +33,9 @@ static bool resolveExtractedPath(const std::string& root, const char* logical,
             current = exact;
             continue;
         }
+#ifdef _WIN32
+        return false;  // lookups already ignore case; listing the directory cannot find more
+#endif
         std::vector<std::string> matches;
         for (fs::directory_iterator it(current, error), end; !error && it != end; it.increment(error)) {
             const std::string candidate = it->path().filename().string();
@@ -58,7 +61,7 @@ static std::vector<std::string> scanDirectoryBundles(const std::string& root) {
         if (it->is_directory(error)) {
             const auto name = it->path().filename().string();
             if (name.size() > 4 && strcasecmp(name.c_str() + name.size() - 4, ".vl2") == 0) {
-                bundles.push_back(it->path().string());
+                bundles.push_back(it->path().generic_string());
                 it.disable_recursion_pending();
             }
         }
@@ -382,7 +385,7 @@ int64_t FileSystem::fileModifyTime(const char* path) const {
         std::string resolved;
         if (!resolveExtractedPath(root, path, resolved)) continue;
         const auto file = fs::path(resolved);
-        if (!TorchPath::staysWithinRoot(root.c_str(), file.c_str()) || !fs::is_regular_file(file)) continue;
+        if (!TorchPath::staysWithinRoot(root.c_str(), file.generic_string().c_str()) || !fs::is_regular_file(file)) continue;
         std::error_code error;
         const auto stamp = fs::last_write_time(file, error);
         if (error) continue;
@@ -415,7 +418,7 @@ void FileSystem::listFiles(const char* pattern, std::vector<std::string>& out) c
                     continue;
                 }
                 if (e.is_regular_file()) {
-                    auto rp = e.path().string().substr(p.length() + 1);
+                    auto rp = e.path().generic_string().substr(p.length() + 1);
                     // FNM_PATHNAME: '*' must not cross '/' — stock T2 findFirstFile() matches
                     // per path component ("textures/skins/*.lmale.png" is direct
                     // children only), and wildcard-crossing made overlapping scans

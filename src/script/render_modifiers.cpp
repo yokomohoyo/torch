@@ -7,6 +7,7 @@
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 
+#include "core/executable_path.h"
 #include <cstdlib>
 #include <strings.h>
 #include <fstream>
@@ -30,7 +31,7 @@ bool readFile(const std::string& path, std::string& out) {
     if (!in && (path == "config/render-modifiers.datablocks.cfg" ||
                 path == "config/render-modifiers.objects.cfg")) {
         std::error_code error;
-        const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+        const auto executable = executablePath(error);
         if (!error) {
             const auto root = executable.parent_path().parent_path();
             for (const auto& candidate : {root / path, root / "share" / "torch" / path}) {

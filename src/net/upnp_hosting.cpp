@@ -1,5 +1,6 @@
 #include "net/upnp_hosting.h"
 
+#include "core/executable_path.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -25,7 +26,7 @@ void closeFd(int& fd) {
 std::string helperPath() {
     if (const char* path = std::getenv("TORCH_UPNP_HELPER"); path && *path) return path;
     std::error_code error;
-    const auto exe = std::filesystem::read_symlink("/proc/self/exe", error);
+    const auto exe = executablePath(error);
     if (error) return {};
     for (const auto& candidate : {exe.parent_path() / "upnp_igd.py",
                                  exe.parent_path() / "../share/torch/upnp_igd.py"}) {

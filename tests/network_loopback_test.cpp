@@ -471,7 +471,7 @@ int main() {
     auto* testFileSystem = new FileSystem;
     assert(testFileSystem->init({dataRoot.string()}));
     Vl2Archive scriptsArchive;
-    assert(scriptsArchive.open(scriptsPath.c_str()));
+    assert(scriptsArchive.open(scriptsPath.string().c_str()));
     std::vector<uint8_t> gameGuiData;
     assert(scriptsArchive.readFile("gui/GameGui.gui", gameGuiData) && !gameGuiData.empty());
     Engine::instance().filesys = testFileSystem;
@@ -1812,7 +1812,7 @@ int main() {
         roundTrip.collisionOnly=true;
         assert(roundTrip.load(heightBytes.data(),heightBytes.size(),false));
         assert(roundTrip.size==256&&roundTrip.heights.size()==256u*256u);
-        Engine::instance().fs().addPath(std::filesystem::current_path().c_str());
+        Engine::instance().fs().addPath(std::filesystem::current_path().string().c_str());
         assert(call("terraformer::terrainfile",{VMValue("HeightFieldFile"),VMValue("fileRegister"),
                                                   VMValue(heightFile)}).toInt()==1);
         assert(call("terraformer::terrainfile",{VMValue("HeightFieldFile"),VMValue("missingRegister"),
@@ -2130,7 +2130,7 @@ int main() {
         GuiRenderer* previousGui=Engine::instance().gui;
         Engine::instance().gui=&gui;
         auto* dtsArchive=new Vl2Archive;
-        assert(dtsArchive->open(shapesPath.c_str()));
+        assert(dtsArchive->open(shapesPath.string().c_str()));
         Engine::instance().fs().addArchive(dtsArchive);
         auto invoke=[utilityScript](const std::string& object,const std::string& method,
                                     const std::vector<VMValue>& args=std::vector<VMValue>{}) {
@@ -2442,7 +2442,7 @@ int main() {
         invoke("AviParityProbe","setFilename",{VMValue("missing_test_movie.avi")});
         assert(aviControl->fields["done"]=="1");
         aviFiles.setOriginalOnly(originalOnly);
-        std::filesystem::remove_all(aviDirectory);
+        { std::error_code cleanup; std::filesystem::remove_all(aviDirectory, cleanup); }  // Windows keeps open files
 #endif
         auto* inventoryControl=gui.soToGui("HudInventoryParityProbe",nullptr);
         assert(inventoryControl);
@@ -4240,7 +4240,7 @@ int main() {
         utilityScript->execute("BanList::removeBan(8, \"\");");
         Console::instance().setVariable("outputDir",oldOutputDir.c_str());
         Console::instance().setVariable("modPath",oldModPath.c_str());
-        std::filesystem::remove_all(outputDir);
+        { std::error_code cleanup; std::filesystem::remove_all(outputDir, cleanup); }  // Windows keeps open files
     }
     // GameConnection::setBlackOut: no time sets the level at once; a timed
     // fade starts from the other extreme.
@@ -4708,7 +4708,7 @@ int main() {
     const auto restored = snapshotClient.observerSnapshot();
     assert(restored.missionCrc == 0x12345678 && restored.hasCameraFov && restored.cameraFov == 92);
     assert(restored.controlAssigned && restored.controlGhost == 12);
-    assert(restored.ghostClasses.size() == 2 && restored.ghostClasses[1] == std::pair<uint16_t, uint16_t>(44, 20));
+    assert((restored.ghostClasses.size() == 2 && restored.ghostClasses[1] == std::pair<uint16_t, uint16_t>(44, 20)));
     assert(restored.datablocks.at(77).audioEnvironmentRef == 17);
     assert(restoredTargets == std::vector<uint16_t>{12});
 
@@ -5710,7 +5710,7 @@ int main() {
             FileSystem shapesFs;
             assert(shapesFs.init({base.string()}));
             auto* shapes = new Vl2Archive;
-            assert(shapes->open(shapesPath.c_str()));
+            assert(shapes->open(shapesPath.string().c_str()));
             shapesFs.addArchive(shapes);
             Engine::instance().filesys = &shapesFs;
             const auto* mpbWheels=wheeledVehicleWheelData("vehicle_land_mpbase.dts",1.6f);
@@ -6154,7 +6154,7 @@ int main() {
         FileSystem playerFileSystem;
         assert(playerFileSystem.init({dataRoot.string()}));
         auto* playerShapes = new Vl2Archive;
-        assert(playerShapes->open(shapesPath.c_str()));
+        assert(playerShapes->open(shapesPath.string().c_str()));
         playerFileSystem.addArchive(playerShapes);
         Engine::instance().filesys = &playerFileSystem;
         const auto& armSequences = hot->actionNames();
@@ -7759,7 +7759,7 @@ int main() {
         FileSystem actionFs;
         assert(actionFs.init({base.string()}));
         auto* actionArchive=new Vl2Archive;
-        assert(actionArchive->open(shapesPath.c_str()));
+        assert(actionArchive->open(shapesPath.string().c_str()));
         actionFs.addArchive(actionArchive);
         FileSystem* previousFiles=Engine::instance().filesys;
         Game* previousGame=Engine::instance().g;

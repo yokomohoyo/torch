@@ -47,8 +47,8 @@ while not select.select([sys.stdin], [], [], 0.02)[0]:
 assert not sys.stdin.read()
 append("stop")
 )PY";
-    assert(setenv("TORCH_UPNP_HELPER", helper.c_str(), 1) == 0);
-    assert(setenv("TORCH_MOCK_UPNP_LOG", log.c_str(), 1) == 0);
+    assert(setenv("TORCH_UPNP_HELPER", helper.string().c_str(), 1) == 0);
+    assert(setenv("TORCH_MOCK_UPNP_LOG", log.string().c_str(), 1) == 0);
 
     using net::UpnpGameBinding;
     using net::UpnpHosting;

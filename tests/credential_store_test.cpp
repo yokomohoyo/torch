@@ -22,7 +22,7 @@ static std::string slurp(const fs::path& path) {
 
 static mode_t modeOf(const fs::path& path) {
     struct stat st {};
-    assert(stat(path.c_str(), &st) == 0);
+    assert(stat(path.string().c_str(), &st) == 0);
     return st.st_mode & 07777;
 }
 
@@ -79,7 +79,7 @@ int main() {
         const fs::path dir = root / "loose";
         CredentialStore store(dir.string(), "");
         assert(store.save("a", "b"));
-        chmod((dir / "credentials").c_str(), 0644);
+        chmod((dir / "credentials").string().c_str(), 0644);
         assert(store.load("a").value() == "b");
         assert(modeOf(dir / "credentials") == 0600);
     }
@@ -110,7 +110,7 @@ int main() {
                     "  clear) rm -f '" << vault.string() << "'/$account ;;\n"
                     "esac\n";
         }
-        chmod((bin / "fake-secret-tool").c_str(), 0755);
+        chmod((bin / "fake-secret-tool").string().c_str(), 0755);
         const fs::path dir = root / "keyring-files";
         CredentialStore store(dir.string(), (bin / "fake-secret-tool").string());
         std::string where;
@@ -137,7 +137,7 @@ int main() {
             std::ofstream tool(bin / "broken-tool");
             tool << "#!/bin/sh\ncat >/dev/null\nexit 1\n";
         }
-        chmod((bin / "broken-tool").c_str(), 0755);
+        chmod((bin / "broken-tool").string().c_str(), 0755);
         CredentialStore broken(dir.string(), (bin / "broken-tool").string());
         assert(broken.save("x", "y", &where) && where == "file");
         assert(broken.load("x").value() == "y");

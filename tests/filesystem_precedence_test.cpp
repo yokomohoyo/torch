@@ -58,9 +58,9 @@ int main() {
 
     FileSystem fs;
     fs.setOriginalOnly(true);
-    fs.addPath(root.c_str());
+    fs.addPath(root.string().c_str());
     auto* archive = new Vl2Archive;
-    assert(archive->open((root / "Base.VL2").c_str()));
+    assert(archive->open((root / "Base.VL2").string().c_str()));
     fs.addArchive(archive);
 
     std::vector<uint8_t> data;
@@ -155,8 +155,8 @@ int main() {
     classic.init({(layered / "classic").string(), (layered / "base").string()});
     auto* baseArchive = new Vl2Archive;
     auto* classicArchive = new Vl2Archive;
-    assert(baseArchive->open((layered / "base/Base.VL2").c_str()));
-    assert(classicArchive->open((layered / "classic/Classic.VL2").c_str()));
+    assert(baseArchive->open((layered / "base/Base.VL2").string().c_str()));
+    assert(classicArchive->open((layered / "classic/Classic.VL2").string().c_str()));
     classic.addArchive(baseArchive);
     classic.addArchive(classicArchive);
     assert(classic.readFile("textures/gui/layer.png", data));
@@ -170,7 +170,7 @@ int main() {
     // VL2 files without extracting either the outer ZIP or the inner archive.
     int zipError = 0;
     const auto nestedVl2Path = root / "NestedFromZip.VL2";
-    zip_t* innerZip = zip_open(nestedVl2Path.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    zip_t* innerZip = zip_open(nestedVl2Path.string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
     assert(innerZip);
     static const char innerShape[] = "shape";
     static const char innerMission[] = "mission";
@@ -179,7 +179,7 @@ int main() {
     assert(zip_close(innerZip) == 0);
     const auto nestedVl2 = readBytes(nestedVl2Path);
     const auto outerZipPath = root / "t2-linux.zip";
-    zip_t* outerZip = zip_open(outerZipPath.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
+    zip_t* outerZip = zip_open(outerZipPath.string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError);
     assert(outerZip);
     static const char looseData[] = "zip-root-loose";
     addZipEntry(outerZip, "t2-linux/console_start.cs", looseData, sizeof(looseData) - 1);
@@ -189,7 +189,7 @@ int main() {
     FileSystem zipped;
     assert(zipped.init({}));
     auto* zipRoot = new ZipArchive;
-    assert(zipRoot->open(outerZipPath.c_str(), "t2-linux/"));
+    assert(zipRoot->open(outerZipPath.string().c_str(), "t2-linux/"));
     auto* nestedArchive = new ZipArchive;
     assert(nestedArchive->openMember(*zipRoot, "base/nested.vl2"));
     zipped.addArchive(zipRoot);
@@ -203,7 +203,7 @@ int main() {
 
     // Invalid paths must not become mounts or escape the logical namespace.
     FileSystem invalid;
-    invalid.addPath((layered / "does-not-exist").c_str());
+    invalid.addPath((layered / "does-not-exist").string().c_str());
     assert(!invalid.fileExists("textures/gui/layer.png"));
     std::filesystem::remove_all(root);
     return 0;

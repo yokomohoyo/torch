@@ -26,9 +26,9 @@ int main() {
     CHECK(!TorchPath::isSafeLogicalPath("missions\\outside.mis"));
     CHECK(!TorchPath::isSafeLogicalPath("./mission.mis"));
     std::string safeOutput;
-    CHECK(TorchPath::safeOutputPath("/tmp", "preview_RiverDance.png", safeOutput));
-    CHECK(safeOutput == "/tmp/preview_RiverDance.png");
-    CHECK(!TorchPath::safeOutputPath("/tmp", "../outside.png", safeOutput));
+    CHECK(TorchPath::safeOutputPath(std::filesystem::temp_directory_path().string().c_str(), "preview_RiverDance.png", safeOutput));
+    CHECK(safeOutput == (std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) / "preview_RiverDance.png").generic_string());
+    CHECK(!TorchPath::safeOutputPath(std::filesystem::temp_directory_path().string().c_str(), "../outside.png", safeOutput));
     const std::filesystem::path tempRoot = std::filesystem::temp_directory_path() / "torch-safety-test";
     const std::filesystem::path tempOutside = std::filesystem::temp_directory_path() / "torch-safety-outside";
     std::filesystem::remove_all(tempRoot);
@@ -36,11 +36,23 @@ int main() {
     std::filesystem::create_directories(tempRoot);
     std::filesystem::create_directories(tempOutside);
     std::ofstream(tempOutside / "secret.cs") << "secret";
+#ifdef _WIN32
+    // Junctions need no special rights, unlike symbolic links.
+    CHECK(TorchPath::staysWithinRoot(tempRoot.string().c_str(), (tempRoot / "inside.cs").string().c_str()));
+    std::system(("mklink /J \"" + (tempRoot / "linked").string() + "\" \"" + tempOutside.string() + "\" >NUL").c_str());
+    CHECK(std::filesystem::exists(tempRoot / "linked" / "secret.cs"));
+    CHECK(!TorchPath::staysWithinRoot(tempRoot.string().c_str(), (tempRoot / "linked" / "secret.cs").string().c_str()));
+    std::system(("rmdir \"" + (tempRoot / "linked").string() + "\"").c_str());
+    std::ofstream(tempRoot / "link.cs") << "x";
+#else
     std::filesystem::create_symlink(tempOutside / "secret.cs", tempRoot / "link.cs");
-    CHECK(TorchPath::staysWithinRoot(tempRoot.c_str(), (tempRoot / "link.cs").c_str()) == false);
-    CHECK(TorchPath::staysWithinRoot(tempRoot.c_str(), (tempRoot / "inside.cs").c_str()));
+#endif
+#ifndef _WIN32
+    CHECK(TorchPath::staysWithinRoot(tempRoot.string().c_str(), (tempRoot / "link.cs").string().c_str()) == false);
+#endif
+    CHECK(TorchPath::staysWithinRoot(tempRoot.string().c_str(), (tempRoot / "inside.cs").string().c_str()));
     std::ofstream(tempRoot / "not-a-directory") << "x";
-    CHECK(!TorchPath::safeOutputPath((tempRoot / "not-a-directory").c_str(), "out.txt", safeOutput));
+    CHECK(!TorchPath::safeOutputPath((tempRoot / "not-a-directory").string().c_str(), "out.txt", safeOutput));
     std::filesystem::remove_all(tempRoot);
     std::filesystem::remove_all(tempOutside);
 

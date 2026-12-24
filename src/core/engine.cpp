@@ -148,6 +148,9 @@ void Engine::syncBindsFromActionMap() {
 }
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <unistd.h>
 #include <signal.h>
 #include <fstream>
@@ -1058,7 +1061,7 @@ bool Engine::init(int argc, char* argv[]) {
             std::string extension = it->path().extension().string();
             for (char& c : extension) c = (char)std::tolower((unsigned char)c);
             if (extension == ".vl2" || extension == ".vol")
-                found.push_back(it->path().string());
+                found.push_back(it->path().generic_string());
         }
         std::sort(found.begin(), found.end());
         return found;
@@ -1068,7 +1071,7 @@ bool Engine::init(int argc, char* argv[]) {
     // searches archives in reverse mount order, matching loose-file priority.
     std::vector<std::string> archiveRoots;
     auto addArchiveRoot = [&archiveRoots](const std::filesystem::path& path) {
-        const std::string value = path.string();
+        const std::string value = path.generic_string();
         if (value.empty() || std::find(archiveRoots.begin(), archiveRoots.end(), value) != archiveRoots.end()) return;
         std::error_code error;
         if (std::filesystem::is_directory(path, error)) archiveRoots.push_back(value);
@@ -1178,9 +1181,9 @@ bool Engine::init(int argc, char* argv[]) {
             std::error_code error;
             if (!std::filesystem::is_regular_file(path, error)) continue;
             auto* vl2 = new Vl2Archive;
-            if (vl2->open(path.string().c_str())) {
+            if (vl2->open(path.generic_string().c_str())) {
                 fs.addArchive(vl2);
-                Console::instance().printf(LogLevel::Info, "Mounted grid sky VL2: %s", path.string().c_str());
+                Console::instance().printf(LogLevel::Info, "Mounted grid sky VL2: %s", path.generic_string().c_str());
                 break;
             }
             delete vl2;
@@ -2632,6 +2635,30 @@ bool Engine::init(int argc, char* argv[]) {
 // The dedicated server's main loop (DemoGame::main with $Server::Dedicated):
 // no window, renderer or audio; the scheduler, the net interface, the
 // server's process list and its connections, and console input on stdin.
+#ifdef _WIN32
+// Standard input cannot be made non-blocking on Windows, so a thread reads it.
+static int readConsoleChar() {
+    struct Input { std::mutex lock; std::deque<char> chars; };
+    static Input* input = [] {
+        auto* shared = new Input;  // the reader outlives main
+        std::thread([shared] {
+            for (char c; read(STDIN_FILENO, &c, 1) == 1;) {
+                std::lock_guard guard(shared->lock);
+                shared->chars.push_back(c);
+            }
+        }).detach();
+        return shared;
+    }();
+    std::lock_guard guard(input->lock);
+    if (input->chars.empty()) return EOF;
+    const char c = input->chars.front();
+    input->chars.pop_front();
+    return (unsigned char)c;
+}
+#else
+static int readConsoleChar() { return getchar(); }
+#endif
+
 void Engine::runDedicated() {
     const int stdinFlags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (stdinFlags >= 0) fcntl(STDIN_FILENO, F_SETFL, stdinFlags | O_NONBLOCK);
@@ -2649,12 +2676,15 @@ void Engine::runDedicated() {
         RenderModifiers::instance().tick(now, true);
         netInterfaceProcess(now);
         RemoteDebug::process();
-        for (int c; (c = getchar()) != EOF;) {
+        for (int c; (c = readConsoleChar()) != EOF;) {
+            if (c == '\r') continue;
             if (c != '\n') { line += (char)c; continue; }
             if (scr->ts()) scr->ts()->execute(line, "stdin");
             line.clear();
         }
+#ifndef _WIN32
         clearerr(stdin);
+#endif
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         FrameTelemetry::get().frameEnd(Timer::now(), 0.0);
     }

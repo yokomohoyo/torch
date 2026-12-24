@@ -1,6 +1,7 @@
 #include "script/mem_patch.h"
 
 #include "core/console.h"
+#include "core/executable_path.h"
 #include "won/hash.h"
 
 #include <atomic>
@@ -175,7 +176,8 @@ const std::string& executableHash() {
     // The running image, not argv[0]: symlinks and the working directory can't
     // pick a different file. The executable can't change under the process.
     static const std::string digest = [] {
-        std::ifstream exe("/proc/self/exe", std::ios::binary);
+        std::error_code pathError;
+        std::ifstream exe(executablePath(pathError), std::ios::binary);
         if (!exe) return std::string();
         won::Bytes data((std::istreambuf_iterator<char>(exe)), std::istreambuf_iterator<char>());
         if (exe.bad()) return std::string();

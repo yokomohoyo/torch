@@ -1,5 +1,6 @@
 #include "postfx/postfx_runtime.h"
 
+#include "core/executable_path.h"
 #include <GL/glew.h>
 
 #include <algorithm>
@@ -921,12 +922,12 @@ bool Runtime::loadPreset(const std::string& nameOrPath) {
     if (!available_) return false;
     const fs::path path = resolvePreset(impl_->presetDir, nameOrPath);
     if (!fs::exists(path)) {
-        impl_->error = "preset not found: " + path.string();
+        impl_->error = "preset not found: " + path.generic_string();
         log(LogLevel::Warn, impl_->error);
         return false;
     }
     impl_->preset = Preset::parse(readFile(path));
-    impl_->presetPath = path.string();
+    impl_->presetPath = path.generic_string();
     impl_->addedFiles.clear();
     impl_->pendingAdds.clear();
     impl_->width = 0;  // force a rebuild with the current size on the next frame
@@ -941,7 +942,7 @@ bool Runtime::savePreset(const std::string& nameOrPath) {
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
     out << impl_->preset.serialize();
-    impl_->presetPath = path.string();
+    impl_->presetPath = path.generic_string();
     return true;
 }
 
@@ -1187,7 +1188,7 @@ bool Runtime::installBundled(const std::string& presetName) {
     namespace fs = std::filesystem;
     std::vector<fs::path> roots = {"config"};
     std::error_code ec;
-    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    const fs::path exe = executablePath(ec);
     if (!ec) roots.push_back(exe.parent_path().parent_path() / "share/torch/config");
     for (const auto& root : roots) {
         if (!fs::is_directory(root / "reshade-presets", ec)) continue;

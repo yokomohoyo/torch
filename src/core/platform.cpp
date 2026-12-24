@@ -71,8 +71,10 @@ Platform::Platform() : impl(new Impl) {}
 Platform::~Platform() { shutdown(); delete impl; }
 
 bool Platform::init(const PlatformConfig& config) {
+#ifndef _WIN32
     // Force X11 backend for GLX compatibility with GLEW
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK)) {
         fprintf(stderr, "SDL3 init failed: %s\n", SDL_GetError());
         return false;

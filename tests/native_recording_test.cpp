@@ -162,5 +162,5 @@ int main() {
     }
     checkPacket(block(0), 2, 1, {{6,239},{7,0}});
     assert(block(3).size() == 8 && timeline.empty());
-    fs::remove_all(tmp);
+    { std::error_code cleanup; fs::remove_all(tmp, cleanup); }  // Windows keeps open files
 }
