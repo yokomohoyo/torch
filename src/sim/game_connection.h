@@ -97,7 +97,13 @@ public:
     // GameConnection::transmitDataBlocks(seq): DataBlockQueueCount
     // SimDataBlockEvents in flight, each delivery posting the next; the
     // last one calls %conn.dataBlocksDone(seq).
-    enum { DataBlockQueueCount = 16, ControlStateSkipAmount = 16 };
+    // A nearby client (this PC or a private network) takes more of them.
+    enum { DataBlockQueueCount = 16, NearbyDataBlockQueueCount = 64, ControlStateSkipAmount = 16 };
+    size_t dataBlockQueueCount() const { return nearby ? NearbyDataBlockQueueCount : DataBlockQueueCount; }
+    // Set once, when the connection is accepted. Until a nearby client controls an object it is loading, and the
+    // server sends full packets as fast as they are acknowledged instead of one per update delay.
+    bool nearby = false;
+    static bool isNearbyAddress(const std::string& address);
     void transmitDataBlocks(uint32_t sequence);
     uint32_t dataBlockSequence = 0;
     int dataBlockModifiedKey = 0;
@@ -209,6 +215,7 @@ public:
     void checkMaxRate();
 
 private:
+    bool sendDataPacket(double now); // true when the packet was full
     void validateSendString(const std::string& value);
     void postDataBlock(const std::string& object, uint32_t index, uint32_t total, uint32_t sequence);
     void dataBlockDelivered(uint32_t index, uint32_t sequence);

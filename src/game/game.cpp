@@ -16537,8 +16537,8 @@ void Game::tickLiveClient(float dt) {
     // Moves are normally built in Game::update, after this frame's input. Shell screens do not
     // run it; keep the connection fed once a whole tick is overdue.
     if (liveMoveClock >= 0.064f) generateLiveMoves();
-    if (!demoPlaying) pumpLiveClient();
-    if (!demoPlaying) preloadWhileLoading();
+    // The world starts in pumpLiveClient. Packets wait there while shapes load, so the loading screen still draws.
+    if (!demoPlaying && !preloadWhileLoading()) pumpLiveClient();
     // GameProcess::advanceTime: the HUD targets follow their objects.
     HUDTargetList::update((uint32_t)(SimState::simTime() * 1000.0), [this](int targetId, float out[3]) {
         return isClientTargetVisible(targetId) && targetBoxCenter(targetId, out);
@@ -16925,18 +16925,20 @@ static std::string preloadGhostClass(const DataBlock& data) {
 
 // Joining a server: loads shapes a few at a time while its datablocks and ghosts arrive and the loading screen
 // still draws. preloadDemoShapes then finds most of them cached instead of stopping the game for all of them.
-void Game::preloadWhileLoading() {
-    if (!demoParser) return;
+// Returns true while every datablock is there and shapes are left to load.
+bool Game::preloadWhileLoading() {
+    if (!demoParser) return false;
     const auto& block = demoParser->getInitialBlock();
-    if (block.dataBlockHeaders.empty()) { preloadTried.clear(); return; }
-    const double deadline = Timer::now() + 0.010;
+    if (block.dataBlockHeaders.empty()) { preloadTried.clear(); return false; }
+    const bool complete = block.dataBlockHeaders.back().index + 1 >= block.dataBlockHeaders.back().total;
+    const double deadline = Timer::now() + 0.020;
     for (const auto& [dbId, path] : block.datablockWeaponShapes) {
         if (!preloadTried.insert("weapon\n" + path).second) continue;
         demoWeaponShape(normalizeShapePath(path).c_str());
-        if (Timer::now() >= deadline) return;
+        if (Timer::now() >= deadline) return complete;
     }
     // These take animations from TSShapeConstructor datablocks, which can come later in the stream.
-    if (block.dataBlockHeaders.back().index + 1 < block.dataBlockHeaders.back().total) return;
+    if (!complete) return false;
     std::set<std::string> skins;
     for (const auto& [id, target] : demoParser->getTargets())
         if (!target.skin.empty()) skins.insert(target.skin);
@@ -16948,9 +16950,10 @@ void Game::preloadWhileLoading() {
         for (const std::string& skin : data.decoded.isPlayerData ? skins : std::set<std::string>{""}) {
             if (!preloadTried.insert(ghostClass + "\n" + shapeRef + "\n" + skin).second) continue;
             getOrLoadDemoShape(ghostClass, skin, shapeRef);
-            if (Timer::now() >= deadline) return;
+            if (Timer::now() >= deadline) return true;
         }
     }
+    return false;
 }
 
 // Loads what the first frames of a match would otherwise load mid-draw: every mounted-image shape, and each

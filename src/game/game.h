@@ -978,7 +978,7 @@ public:
     std::string ghostSummary() const;
     void syncInterpolationVariables();
     void preloadDemoShapes();
-    void preloadWhileLoading();
+    bool preloadWhileLoading();
     // Player/Item::unpackUpdate: the connection's round trip in 1/64 s units, capped at the class's
     // maxLatencyTicks variable (0 by default: no compensation).
     int latencyTicks(const char* maxTicksVariable) const;

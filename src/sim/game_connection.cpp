@@ -387,7 +387,7 @@ void GameConnection::transmitDataBlocks(uint32_t sequence) {
         return;
     }
     maxDataBlockModifiedKey = dataBlockModifiedKey;
-    const size_t max = std::min(i + DataBlockQueueCount, members.size());
+    const size_t max = std::min(i + dataBlockQueueCount(), members.size());
     for (; i < max; ++i) postDataBlock(members[i], (uint32_t)i, (uint32_t)members.size(), sequence);
 }
 
@@ -429,7 +429,7 @@ void GameConnection::postDataBlock(const std::string& object, uint32_t index, ui
 void GameConnection::dataBlockDelivered(uint32_t index, uint32_t sequence) {
     if (dataBlockSequence != sequence) return;
     const auto members = dataBlockGroupMembers();
-    const size_t next = index + DataBlockQueueCount;
+    const size_t next = index + dataBlockQueueCount();
     if (!members.empty() && index == members.size() - 1) {
         dataBlockModifiedKey = maxDataBlockModifiedKey;
         if (auto* ts = ScriptEngine::instance().ts())
@@ -711,6 +711,15 @@ void GameConnection::writeEvents(TorqueBitWriter& w, std::vector<std::shared_ptr
     if (trace) Console::instance().printf(LogLevel::Info, "NET events end at %zu", w.bitPosition());
 }
 
+// "IP:a.b.c.d:port" on this PC or a private network.
+bool GameConnection::isNearbyAddress(const std::string& address) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    const char* text = address.c_str();
+    if (strncasecmp(text, "ip:", 3) == 0) text += 3;
+    if (std::sscanf(text, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return false;
+    return a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168);
+}
+
 void GameConnection::checkPacketSend(double now) {
     if (!deliver) return;
     while (!simulatedQueue.empty() && simulatedQueue.front().first <= Timer::now()) {
@@ -737,6 +746,11 @@ void GameConnection::checkPacketSend(double now) {
     const double delaySeconds = delay / 1000.0;
     const double due = lastUpdate + delaySeconds;
     lastUpdate = (lastUpdate >= 0.0 && now - due < delaySeconds) ? due : now;
+    bool full = sendDataPacket(now);
+    while (full && isServer && nearby && controlObject_.empty() && !protocol.windowFull()) full = sendDataPacket(now);
+}
+
+bool GameConnection::sendDataPacket(double now) {
     FrameTelemetry::get().packetSent(isServer, now);
     TorqueBitWriter w;
     protocol.writePacketHeader(w.raw(), V12::PacketType::Data);
@@ -755,6 +769,7 @@ void GameConnection::checkPacketSend(double now) {
     ghostsInFlight[protocol.lastSent()] = std::move(refs);
     sendTimeInFlight[protocol.lastSent()] = Timer::now() * 1000.0;
     transmit(w.data());
+    return w.bitPosition() > packetBudgetBits();
 }
 
 void GameConnection::transmit(const std::vector<uint8_t>& packet) {

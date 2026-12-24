@@ -270,6 +270,11 @@ public:
 };
 
 int main() {
+    // Only this PC and private networks get the faster stream while loading.
+    for (const char* address : {"IP:127.0.0.1:28000", "ip:10.1.2.3:1", "IP:172.16.0.1:1", "IP:172.31.0.1:1", "IP:192.168.88.25:28000"})
+        assert(GameConnection::isNearbyAddress(address));
+    for (const char* address : {"", "local", "IP:Broadcast:28000", "IP:172.15.0.1:1", "IP:172.32.0.1:1", "IP:192.169.0.1:1", "IP:8.8.8.8:1"})
+        assert(!GameConnection::isNearbyAddress(address));
     setenv("ALSOFT_DRIVERS", "null", 1);
     const char* data = std::getenv("TORCH_TEST_DATA");
     const char* home = std::getenv("HOME");

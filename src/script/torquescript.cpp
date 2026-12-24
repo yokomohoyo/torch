@@ -65,6 +65,18 @@ static std::string normalizedScriptPath(const std::string& path) {
     return std::filesystem::path(path).lexically_normal().generic_string();
 }
 
+// The stock defaults are OptionsDlg's "56K Modem" preset, which makes joining a server take about 20 seconds.
+// Start from its "T1/LAN" preset. Saved preferences load after this and still win, and both ends of a connection
+// settle on the slower one's rate.
+static void raiseNetworkDefaults(TorqueScript& ts) {
+    if (ts.getGlobal("$pref::Net::PacketRateToClient").toInt() != 16 || ts.getGlobal("$pref::Net::PacketSize").toInt() != 240 ||
+        ts.getGlobal("$pref::Net::PacketRateToServer").toInt() != 20)
+        return;
+    ts.setGlobal("$pref::Net::PacketRateToClient", VMValue(32));
+    ts.setGlobal("$pref::Net::PacketSize", VMValue(450));
+    ts.setGlobal("$pref::Net::PacketRateToServer", VMValue(32));
+}
+
 struct TorqueScript::Impl {
     TorqueScript* outer;
     std::unordered_map<std::string, std::function<VMValue(const std::vector<VMValue>&)>> natives;
@@ -2207,8 +2219,11 @@ VMValue TorqueScript::Impl::parsePrimary() {
                     }
                     // Compiled-only installs (the demo) ship name.cs.dso without name.cs.
                     if (Engine::instance().fs().fileExists(normalized.c_str()) ||
-                        Engine::instance().fs().fileExists((normalized + ".dso").c_str()))
-                        return outer->executeFile(normalized);
+                        Engine::instance().fs().fileExists((normalized + ".dso").c_str())) {
+                        const VMValue result = outer->executeFile(normalized);
+                        if (strcasecmp(normalized.c_str(), "scripts/clientDefaults.cs") == 0) raiseNetworkDefaults(*outer);
+                        return result;
+                    }
                     const std::string function = callNames.empty()
                         ? std::string() : " [" + callNames.back() + "]";
                     const std::string location = "TS:" +

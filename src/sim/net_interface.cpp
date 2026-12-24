@@ -659,6 +659,7 @@ void handleConnectRequest(const Address& address, V12BitStream& stream) {
     connection->isServer = true;
     connection->local = false;
     connection->address = addressString;
+    connection->nearby = GameConnection::isNearbyAddress(addressString);
     connection->setConnectSequence(clientConnectSequence ^ serverConnectSequence);
     connection->deliver = [address](const std::vector<uint8_t>& packet) { sendFromPort(address, packet); };
     NetLink link;
