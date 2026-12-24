@@ -8,8 +8,11 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <dpapi.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <direct.h>
 #include <io.h>
 #include <process.h>
 #include <signal.h>
@@ -71,6 +74,41 @@ bool wouldBlock(int fd, int flags, short events) {
     errno = EAGAIN;
     return true;
 }
+// Replaces the access rules inherited from the parent folder: this user, the
+// system and administrators only. Fails on drives without permissions (exFAT).
+int ownerOnly(const char* path) {
+    static const std::string user = [] {
+        std::string sid;
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return sid;
+        alignas(TOKEN_USER) char data[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        DWORD size = 0;
+        char* text = nullptr;
+        if (GetTokenInformation(token, TokenUser, data, sizeof data, &size) &&
+            ConvertSidToStringSidA(((TOKEN_USER*)data)->User.Sid, &text)) {
+            sid = text;
+            LocalFree(text);
+        }
+        CloseHandle(token);
+        return sid;
+    }();
+    const DWORD attributes = GetFileAttributesA(path);
+    const std::string inherit = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) ? "OICI" : "";
+    const std::string rules = "D:P(A;" + inherit + ";FA;;;" + user + ")(A;" + inherit + ";FA;;;SY)(A;" + inherit + ";FA;;;BA)";
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL list = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    const bool ok = !user.empty() &&
+        ConvertStringSecurityDescriptorToSecurityDescriptorA(rules.c_str(), SDDL_REVISION_1, &descriptor, nullptr) &&
+        GetSecurityDescriptorDacl(descriptor, &present, &list, &defaulted) && present && list &&
+        SetNamedSecurityInfoA((char*)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                              nullptr, nullptr, list, nullptr) == ERROR_SUCCESS;
+    if (descriptor) LocalFree(descriptor);
+    if (ok) return 0;
+    errno = EPERM;
+    return -1;
+}
+bool isPrivate(int mode) { return !(mode & 077); }
 int nativeFlags(int flags) { return flags & ~(MsgNoSignal | MsgDontWait); }
 
 struct Startup {
@@ -108,6 +146,7 @@ int __real_close(int);
 int __real_read(int, void*, unsigned);
 int __real_write(int, const void*, unsigned);
 int __real_open(const char*, int, ...);
+int __real_chmod(const char*, int);
 
 ssize_t P(send)(int fd, const void* data, size_t size, int flags) {
     // Winsock takes a buffer of any size whole while the socket has any room, so
@@ -142,7 +181,20 @@ int __wrap_open(const char* path, int flags, ...) {
     const int mode = (flags & _O_CREAT) ? va_arg(args, int) : 0;
     va_end(args);
     if (!strcmp(path, "/dev/null")) path = "NUL";
-    return __real_open(path, (flags & ~NonBlock) | _O_BINARY, mode & (_S_IREAD | _S_IWRITE));
+    // Like POSIX, the mode only counts for a file this call creates.
+    const bool restrict = (flags & _O_CREAT) && isPrivate(mode) && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES;
+    const int fd = __real_open(path, (flags & ~NonBlock) | _O_BINARY, mode & (_S_IREAD | _S_IWRITE));
+    if (fd >= 0 && restrict) ownerOnly(path);
+    return fd;
+}
+int __wrap_chmod(const char* path, int mode) {
+    if (__real_chmod(path, mode & (_S_IREAD | _S_IWRITE)) != 0) return -1;
+    return isPrivate(mode) ? ownerOnly(path) : 0;
+}
+int torch_mkdir(const char* path, int mode) {
+    if (_mkdir(path) != 0) return -1;
+    if (isPrivate(mode)) ownerOnly(path);
+    return 0;
 }
 // msvcrt's number parsing reads "nan", "inf" and "0x10" as 0; MinGW's own is C99.
 double __mingw_strtod(const char*, char**);
@@ -384,7 +436,13 @@ int P(setenv)(const char* name, const char* value, int overwrite) {
 }
 int P(unsetenv)(const char* name) { return _putenv_s(name, "") ? -1 : 0; }
 int P(fsync)(int fd) { return _commit(fd); }
-int P(fchmod)(int, int) { return 0; }  // files inherit the profile folder's access rules
+int P(fchmod)(int fd, int mode) {
+    if (!isPrivate(mode)) return 0;
+    char path[1024];
+    const DWORD n = GetFinalPathNameByHandleA((HANDLE)_get_osfhandle(fd), path, sizeof path, FILE_NAME_NORMALIZED);
+    if (!n || n >= sizeof path) { errno = EBADF; return -1; }
+    return ownerOnly(path);
+}
 long P(sysconf)(int) { SYSTEM_INFO info; GetSystemInfo(&info); return (long)info.dwPageSize; }
 int P(mprotect)(void*, size_t, int) { errno = ENOSYS; return -1; }
 ssize_t P(getrandom)(void* out, size_t size, unsigned) {
@@ -399,7 +457,7 @@ char* P(mkdtemp)(char* path) {
         unsigned char random[6];
         if (P(getrandom)(random, sizeof random, 0) < 0) return nullptr;
         for (int i = 0; i < 6; ++i) path[n - 6 + i] = "abcdefghijklmnopqrstuvwxyz012345"[random[i] & 31];
-        if (CreateDirectoryA(path, nullptr)) return path;
+        if (CreateDirectoryA(path, nullptr)) { ownerOnly(path); return path; }
         if (GetLastError() != ERROR_ALREADY_EXISTS) break;
     }
     errno = EACCES;

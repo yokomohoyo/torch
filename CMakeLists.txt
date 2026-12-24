@@ -31,7 +31,7 @@ if(WIN32)
     target_link_libraries(torch_win32 PUBLIC ws2_32 bcrypt crypt32)
     target_link_options(torch_win32 INTERFACE
         -static-libgcc -static-libstdc++ -Wl,--undefined=__wrap_read
-        -Wl,--wrap=close,--wrap=read,--wrap=write,--wrap=open,--wrap=rename,--wrap=atof,--wrap=strtod,--wrap=strtof)
+        -Wl,--wrap=close,--wrap=read,--wrap=write,--wrap=open,--wrap=chmod,--wrap=rename,--wrap=atof,--wrap=strtod,--wrap=strtof)
     set(TORCH_WIN32_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/compat/win32/include)
     target_include_directories(torch_win32 INTERFACE ${TORCH_WIN32_INCLUDE})
     target_compile_options(torch_win32 INTERFACE -Wa,-mbig-obj
@@ -834,6 +834,9 @@ torch_add_unit_test(torch_spectator_director_test torch_spectator_director tests
 torch_add_unit_test(torch_camera_tour_test torch_camera_tour tests/camera_tour_test.cpp)
 torch_add_unit_test(torch_credential_store_test torch_credential_store
     tests/credential_store_test.cpp src/won/credential_store.cpp)
+torch_add_unit_test(torch_private_files_test torch_private_files
+    tests/private_files_test.cpp)
+target_link_libraries(torch_private_files_test PRIVATE won)
 torch_add_unit_test(torch_spectator_link_test torch_spectator_link tests/spectator_link_test.cpp)
 torch_add_unit_test(torch_upnp_hosting_test torch_upnp_hosting
     tests/upnp_hosting_test.cpp src/net/upnp_hosting.cpp)

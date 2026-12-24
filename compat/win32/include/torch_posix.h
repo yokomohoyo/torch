@@ -71,6 +71,9 @@ pid_t waitpid(pid_t pid, int* status, int options) TORCH_SYM(waitpid);
 int kill(pid_t pid, int sig) TORCH_SYM(kill);
 // True for symbolic links and junctions; MinGW's std::filesystem sees neither.
 int torch_is_link(const char* path);
+// Modes without group and other bits (0600, 0700) become Windows access rules
+// for the user alone. Looser modes leave the access rules as they are.
+int torch_mkdir(const char* path, int mode);
 // Encrypts data for the signed-in Windows user, or decrypts it again. Returns
 // a buffer to free(), or null.
 char* torch_protect(const char* data, size_t size, int decrypt, size_t* outSize);
@@ -90,7 +93,7 @@ char* strndup(const char* text, size_t size) TORCH_SYM(strndup);
 time_t timegm(struct tm* value) TORCH_SYM(timegm);
 }
 #ifdef __cplusplus
-inline int mkdir(const char* path, int) { return ::_mkdir(path); }
+inline int mkdir(const char* path, int mode) { return torch_mkdir(path, mode); }
 #ifndef localtime_r
 inline struct tm* torch_localtime_r(const time_t* t, struct tm* out) { return localtime_s(out, t) == 0 ? out : nullptr; }
 inline struct tm* torch_gmtime_r(const time_t* t, struct tm* out) { return gmtime_s(out, t) == 0 ? out : nullptr; }
