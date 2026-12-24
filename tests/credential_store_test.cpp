@@ -20,11 +20,13 @@ static std::string slurp(const fs::path& path) {
     return ss.str();
 }
 
+#ifndef _WIN32
 static mode_t modeOf(const fs::path& path) {
     struct stat st {};
     assert(stat(path.string().c_str(), &st) == 0);
     return st.st_mode & 07777;
 }
+#endif
 
 int main() {
     const fs::path root = fs::temp_directory_path() / ("torch-credential-test-" + std::to_string(getpid()));
@@ -49,8 +51,15 @@ int main() {
         std::string where;
         assert(store.save("LouCypher", "hunter2", &where));
         assert(where == "file");
+#ifdef _WIN32
+        // File modes protect nothing here, so the password must be encrypted, not just base64.
+        const std::string stored = slurp(dir / "credentials");
+        assert(stored.rfind("v2\t6c6f75637970686572\t", 0) == 0);
+        assert(stored.find("aHVudGVyMg==") == std::string::npos && stored.find("hunter2") == std::string::npos);
+#else
         assert(modeOf(dir) == 0700);
         assert(modeOf(dir / "credentials") == 0600);
+#endif
         assert(store.load("LouCypher").value() == "hunter2");
         assert(store.load("loucypher").value() == "hunter2");  // account names are not case-sensitive
         assert(!store.load("someoneelse"));
@@ -74,6 +83,23 @@ int main() {
         assert(!fs::exists(dir / "credentials"));
     }
 
+#ifdef _WIN32
+    // Passwords left unencrypted by an older version are encrypted on first use, and a line that
+    // cannot be decrypted (another user or PC) is not taken for a password.
+    {
+        const fs::path dir = root / "plain";
+        fs::create_directories(dir);
+        std::ofstream(dir / "credentials") << "v1\t61\tYg==\nv1\t63\tZGVmZ2hp\n";
+        CredentialStore store(dir.string(), "");
+        assert(store.load("a").value() == "b");
+        const std::string stored = slurp(dir / "credentials");
+        assert(stored.find("v1\t") == std::string::npos && stored.find("ZGVmZ2hp") == std::string::npos);
+        assert(store.load("c").value() == "defghi");
+        std::ofstream(dir / "credentials") << "v2\t61\tYg==\n";
+        assert(!store.load("a"));
+        assert(store.save("a", "new") && store.load("a").value() == "new");
+    }
+#else
     // A loosened file is tightened before use.
     {
         const fs::path dir = root / "loose";
@@ -83,6 +109,7 @@ int main() {
         assert(store.load("a").value() == "b");
         assert(modeOf(dir / "credentials") == 0600);
     }
+#endif
 
     // No keyring and no directory: nothing can be saved, and it says so.
     {
@@ -91,6 +118,7 @@ int main() {
         assert(!store.load("a"));
     }
 
+#ifndef _WIN32  // the keyring helper is Linux only
     // Keyring path with a stand-in secret-tool that records how it was called.
     {
         setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent", 1);
@@ -153,6 +181,17 @@ int main() {
         assert(noBus.save("nb", "pw", &where) && where == "file");
         assert(slurp(log) == logBefore);
     }
+#else
+    // The keyring helper cannot run on Windows: the encrypted file takes over.
+    {
+        setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent", 1);
+        CredentialStore store((root / "keyring-files").string(), "secret-tool");
+        std::string where;
+        assert(store.save("x", "y", &where) && where == "file");
+        assert(store.load("x").value() == "y");
+        unsetenv("DBUS_SESSION_BUS_ADDRESS");
+    }
+#endif
 
     fs::remove_all(root);
     std::cout << "credential store test passed\n";

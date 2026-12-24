@@ -261,15 +261,35 @@ namespace {
 // user (hex) -> password, in file order.
 using Entries = std::vector<std::pair<std::string, std::string>>;
 
-Entries readEntries(const std::filesystem::path& path) {
+// Lines are "v1" with the password as it is, or "v2" with the password encrypted by Windows.
+#ifdef _WIN32
+constexpr const char* kLineVersion = "v2";
+bool protect(const std::string& in, bool decrypt, std::string& out) {
+    size_t size = 0;
+    char* data = torch_protect(in.data(), in.size(), decrypt, &size);
+    if (!data) return false;
+    out.assign(data, size);
+    free(data);
+    return true;
+}
+#else
+constexpr const char* kLineVersion = "v1";
+#endif
+
+// `outdated` (optional) is set when a line is not in the form that would be written now.
+Entries readEntries(const std::filesystem::path& path, bool* outdated = nullptr) {
     Entries entries;
     std::ifstream in(path);
     std::string line;
     while (std::getline(in, line)) {
         const std::vector<std::string> parts = splitTabs(line);
-        if (parts.size() != 3 || parts[0] != "v1") continue;
+        if (parts.size() != 3 || (parts[0] != "v1" && parts[0] != kLineVersion)) continue;
         std::string password;
         if (!base64Decode(parts[2], password)) continue;
+#ifdef _WIN32
+        if (parts[0] == kLineVersion && !protect(password, true, password)) continue;  // another user or PC
+#endif
+        if (outdated && parts[0] != kLineVersion) *outdated = true;
         entries.emplace_back(parts[1], password);
     }
     return entries;
@@ -287,7 +307,13 @@ bool writeEntries(const std::filesystem::path& dir, const std::filesystem::path&
         return true;
     }
     std::ostringstream body;
-    for (const auto& [user, password] : entries) body << "v1\t" << user << '\t' << base64Encode(password) << '\n';
+    for (const auto& [user, password] : entries) {
+        std::string stored = password;
+#ifdef _WIN32
+        if (!protect(password, false, stored)) return false;  // never fall back to plain text
+#endif
+        body << kLineVersion << '\t' << user << '\t' << base64Encode(stored) << '\n';
+    }
     const std::string text = body.str();
     const std::filesystem::path temp = path.string() + ".tmp." + std::to_string(getpid());
     const int fd = open(temp.string().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -330,7 +356,10 @@ std::optional<std::string> CredentialStore::fileLoad(const std::string& user) {
     if (stat(path.string().c_str(), &st) != 0) return std::nullopt;
     if (st.st_mode & (S_IRWXG | S_IRWXO)) chmod(path.string().c_str(), 0600);  // tighten a loosened file before using it
     const std::string key = hexEncode(user);
-    for (const auto& [entryUser, password] : readEntries(path))
+    bool outdated = false;
+    const Entries entries = readEntries(path, &outdated);
+    if (outdated) writeEntries(path.parent_path(), path, entries);  // encrypt what an older version left
+    for (const auto& [entryUser, password] : entries)
         if (entryUser == key && validPassword(password)) return password;
     return std::nullopt;
 }

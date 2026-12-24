@@ -4,6 +4,8 @@
 // usable; the password is passed on its standard input, never on a command line. Without a
 // keyring it falls back to a file readable only by the user. That file is NOT encrypted: its
 // protection is the file mode, so anyone who can read your home directory or backups can read it.
+// On Windows file modes protect nothing, so there the passwords in the file are encrypted for the
+// signed-in Windows user (DPAPI).
 // Nothing here ever writes a password into game scripts, prefs or logs.
 #pragma once
 

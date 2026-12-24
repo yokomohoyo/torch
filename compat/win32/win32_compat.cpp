@@ -7,6 +7,7 @@
 #include <mstcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <dpapi.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <io.h>
@@ -344,6 +345,18 @@ pid_t P(waitpid)(pid_t pid, int* status, int options) {
     return pid;
 }
 int P(kill)(pid_t, int) { errno = ENOSYS; return -1; }
+char* torch_protect(const char* data, size_t size, int decrypt, size_t* outSize) {
+    DATA_BLOB in{(DWORD)size, (BYTE*)data}, out{};
+    const BOOL ok = decrypt
+        ? CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)
+        : CryptProtectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    if (!ok) return nullptr;
+    char* copy = (char*)malloc(out.cbData ? out.cbData : 1);
+    if (copy) { memcpy(copy, out.pbData, out.cbData); *outSize = out.cbData; }
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return copy;
+}
 int torch_is_link(const char* path) {
     WIN32_FIND_DATAA found;
     const HANDLE search = FindFirstFileA(path, &found);

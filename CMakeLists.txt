@@ -28,7 +28,7 @@ if(WIN32)
     # source file that sees the real Winsock instead.
     add_library(torch_win32 STATIC compat/win32/win32_compat.cpp)
     target_compile_options(torch_win32 PRIVATE -Wno-error)
-    target_link_libraries(torch_win32 PUBLIC ws2_32 bcrypt)
+    target_link_libraries(torch_win32 PUBLIC ws2_32 bcrypt crypt32)
     target_link_options(torch_win32 INTERFACE
         -static-libgcc -static-libstdc++ -Wl,--undefined=__wrap_read
         -Wl,--wrap=close,--wrap=read,--wrap=write,--wrap=open,--wrap=rename,--wrap=atof,--wrap=strtod,--wrap=strtof)

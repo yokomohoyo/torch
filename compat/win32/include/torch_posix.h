@@ -71,6 +71,9 @@ pid_t waitpid(pid_t pid, int* status, int options) TORCH_SYM(waitpid);
 int kill(pid_t pid, int sig) TORCH_SYM(kill);
 // True for symbolic links and junctions; MinGW's std::filesystem sees neither.
 int torch_is_link(const char* path);
+// Encrypts data for the signed-in Windows user, or decrypts it again. Returns
+// a buffer to free(), or null.
+char* torch_protect(const char* data, size_t size, int decrypt, size_t* outSize);
 ssize_t readlink(const char* path, char* out, size_t size) TORCH_SYM(readlink);
 char* realpath(const char* path, char* out) TORCH_SYM(realpath);
 int setenv(const char* name, const char* value, int overwrite) TORCH_SYM(setenv);

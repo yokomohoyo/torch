@@ -279,7 +279,7 @@ hook.server.upnp = 1
 
 Requires UPnP IGD enabled on the router and Python 3.9+. Torch uses a bundled helper (`TORCH_UPNP_HELPER` to override), talks only to the IPv4 default gateway, requests finite-lease cleanup on stop/disable/port change/quit, and never clobbers existing mappings. `hook_option("server.public_address")` reports the router WAN IPv4 while leased (manual overrides via `hook.server.public_address` / `wonPublicAddress` / `TORCH_WON_PUBLIC_ADDRESS`). UPnP does not bypass CGNAT/upstream NAT/local firewalls.
 
-**Remembered password:** the login “Remember Password” box stores the password per account after successful login. Storage: desktop keyring via `secret-tool` (Secret Service) when available; otherwise `~/.torch/credentials` (mode `0600`, **not encrypted** — protect your home dir/backups). Unticking+successful login forgets it. Env: `TORCH_CREDENTIALS_DIR`, `TORCH_CREDENTIAL_KEYRING=0`. Console: `WONSavedPassword(name)`, `WONForgetSavedPassword(name)`.
+**Remembered password:** the login “Remember Password” box stores the password per account after successful login. Storage: desktop keyring via `secret-tool` (Secret Service) when available; otherwise `~/.torch/credentials` (mode `0600`, **not encrypted** — protect your home dir/backups; on Windows, encrypted for the signed-in Windows user). Unticking+successful login forgets it. Env: `TORCH_CREDENTIALS_DIR`, `TORCH_CREDENTIAL_KEYRING=0`. Console: `WONSavedPassword(name)`, `WONForgetSavedPassword(name)`.
 
 ### Remote console & TorqueScript debugger
 
