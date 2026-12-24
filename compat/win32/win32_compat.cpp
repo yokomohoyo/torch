@@ -109,8 +109,20 @@ int __real_write(int, const void*, unsigned);
 int __real_open(const char*, int, ...);
 
 ssize_t P(send)(int fd, const void* data, size_t size, int flags) {
-    if (wouldBlock(fd, flags, POLLWRNORM)) return -1;
-    return checked(send(native(fd), (const char*)data, (int)size, nativeFlags(flags)));
+    // Winsock takes a buffer of any size whole while the socket has any room, so
+    // the caller never sees a slow peer. Pieces make it stop when the socket is
+    // full. No datagram is as large as one piece, so none is split.
+    constexpr size_t Piece = 64 * 1024;
+    size_t sent = 0;
+    do {
+        const size_t want = size - sent < Piece ? size - sent : Piece;
+        const int n = wouldBlock(fd, flags, POLLWRNORM) ? -1
+            : checked(send(native(fd), (const char*)data + sent, (int)want, nativeFlags(flags)));
+        if (n < 0) return sent ? (ssize_t)sent : -1;
+        sent += (size_t)n;
+        if ((size_t)n < want) break;
+    } while (sent < size);
+    return (ssize_t)sent;
 }
 ssize_t P(recv)(int fd, void* data, size_t size, int flags) {
     if (wouldBlock(fd, flags, POLLRDNORM)) return -1;
