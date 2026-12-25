@@ -327,6 +327,27 @@ void writeObject(TorqueScript& ts, ScriptObject* object, int depth, std::string&
 
 std::string consoleExpandEscape(const std::string& text) { return expandEscape(text); }
 
+std::string consoleVariableSource(const std::string& name) {
+    const size_t bracket = name.find('[');
+    const std::string base = name.substr(0, bracket);
+    const size_t first = !base.empty() && base[0] == '$' ? 1 : 0;
+    if (base.size() == first || isdigit((unsigned char)base[first])) return {};
+    for (size_t i = first; i < base.size(); ++i)
+        if (!isalnum((unsigned char)base[i]) && base[i] != '_' && base[i] != ':') return {};
+    if (bracket == std::string::npos) return base;
+    if (name.back() != ']') return {};
+    return base + "[\"" + expandEscape(name.substr(bracket + 1, name.size() - bracket - 2)) + "\"]";
+}
+
+std::string scriptOutputPath(std::string logical) {
+    std::replace(logical.begin(), logical.end(), '\\', '/');
+    const std::string outDir = Console::instance().getStringVariable("outputDir", "");
+    if (outDir.empty() || !TorchPath::isSafeLogicalPath(logical.c_str())) return {};
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+    return outputPath(logical);
+}
+
 void registerConsoleExtras(TorqueScript& ts) {
     // --- strings -----------------------------------------------------------
     ts.registerNative("removeWord", [](const Args& a) -> VMValue {

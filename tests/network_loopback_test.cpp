@@ -1,3 +1,4 @@
+#include "net/remote_command.h"
 #include "sim/game_connection.h"
 #include "ai/ai_connection.h"
 #include "game/live_move.h"
@@ -4243,9 +4244,63 @@ int main() {
         const std::string script((std::istreambuf_iterator<char>(exported)),{});
         assert(script.find("BanList::addAbsolute(8, \"IP:1.2.3.4:*\", 0);\r\n")!=std::string::npos);
         utilityScript->execute("BanList::removeBan(8, \"\");");
+        // export() writes script, so text from other players must come back
+        // as the same text and never run.
+        const std::string hostile = "A\";$ExportRan=1;//\\\n\t'\x02\x10\x1f\xe9 end\\";
+        const std::string index = "x]=1;$ExportRan=1;$y[\"";
+        utilityScript->setGlobal("$ExportProbe::Name", VMValue(hostile));
+        utilityScript->setGlobal("$ExportProbe::Row[" + index + "]", VMValue("row"));
+        utilityScript->setGlobal("$ExportProbe::Row[0,name]", VMValue("cell"));
+        utilityScript->setGlobal("$ExportProbe::Bad=1;$ExportRan", VMValue("2"));
+        assert(utilityScript->callFunction("export", {VMValue("$ExportProbe::*"), VMValue("probe.cs"),
+                                                      VMValue("false")}).toInt() == 1);
+        std::string saved;
+        { std::ifstream in(outputDir/"base/probe.cs", std::ios::binary);
+          saved.assign(std::istreambuf_iterator<char>(in), {}); }
+        assert(saved.find("Bad") == std::string::npos);
+        utilityScript->setGlobal("$ExportProbe::Name", VMValue(""));
+        utilityScript->setGlobal("$ExportProbe::Row[" + index + "]", VMValue(""));
+        utilityScript->setGlobal("$ExportProbe::Row[0,name]", VMValue(""));
+        utilityScript->execute(saved, "probe.cs");
+        assert(utilityScript->getGlobal("$ExportRan").toString().empty());
+        assert(utilityScript->getGlobal("$ExportProbe::Name").toString() == hostile);
+        assert(utilityScript->getGlobal("$ExportProbe::Row[" + index + "]").toString() == "row");
+        assert(utilityScript->getGlobal("$ExportProbe::Row[0,name]").toString() == "cell");
+        // Files stay below the mod's output folder, whichever call writes them.
+        { std::ofstream(outputDir / "secret.txt") << "secret"; }
+        const std::string absolute = (outputDir / "absolute.cs").generic_string();
+        for (const std::string& path : {std::string("../escape.cs"), std::string("..\\escape.cs"), absolute})
+            assert(utilityScript->callFunction("export", {VMValue("$ExportProbe::*"), VMValue(path)}).toInt() == 0);
+        utilityScript->execute("new ScriptObject(PathProbe);");
+        auto probe = [&](const std::string& method, const std::string& argument) {
+            utilityScript->setGlobal("$ProbeArgument", VMValue(argument));
+            utilityScript->execute("$ProbeResult = PathProbe." + method + "($ProbeArgument);");
+            return utilityScript->getGlobal("$ProbeResult").toString();
+        };
+        for (const std::string& path : {std::string("../escape.cs"), std::string("..\\escape.cs"), absolute}) {
+            assert(probe("openForWrite", path) == "0");
+            assert(probe("openForAppend", path) == "0");
+            probe("close", "");
+        }
+        assert(probe("openForRead", "../secret.txt") == "0");
+        assert(!std::filesystem::exists(outputDir / "escape.cs") && !std::filesystem::exists(outputDir / "absolute.cs"));
+        // A normal file in a new folder still works.
+        assert(probe("openForWrite", "lists/mine.txt") == "1");
+        probe("writeLine", "hello");
+        probe("close", "");
+        assert(probe("openForRead", "lists/mine.txt") == "1" && probe("readLine", "") == "hello");
+        utilityScript->execute("PathProbe.delete(); deleteVariables(\"$ExportProbe::*\");");
         Console::instance().setVariable("outputDir",oldOutputDir.c_str());
         Console::instance().setVariable("modPath",oldModPath.c_str());
         { std::error_code cleanup; std::filesystem::remove_all(outputDir, cleanup); }  // Windows keeps open files
+    }
+    {
+        // A small packet whose arguments repeat each other cannot fill the
+        // memory of whoever runs the command.
+        std::vector<std::string> bomb(12, "%1%1%1%1%1%1%1%1%1%1%1%1%1%1%1%1");
+        bomb.back() = std::string(200, 'x');
+        for (const auto& argument : RemoteCommand::scriptArguments(bomb, std::vector<bool>(bomb.size(), true)))
+            assert(argument.size() <= NetStrings::MaxExpandedText + 16);
     }
     // GameConnection::setBlackOut: no time sets the level at once; a timed
     // fade starts from the other extreme.

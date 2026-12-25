@@ -15,5 +15,11 @@ int main() {
     std::vector<std::string> odd{"%3|%%|%x|%"};
     expandTagged(odd, {true});
     assert(odd[0] == "|%|x|");
+    // Arguments that repeat the ones after them stay small.
+    std::vector<std::string> bomb(12, "%1%1%1%1%1%1%1%1%1%1%1%1%1%1%1%1");
+    bomb.back() = std::string(200, 'x');
+    expandTagged(bomb, std::vector<bool>(12, true));
+    for (const auto& arg : bomb) assert(arg.size() <= NetStrings::MaxExpandedText);
+    assert(bomb[0].size() == NetStrings::MaxExpandedText);
     return 0;
 }

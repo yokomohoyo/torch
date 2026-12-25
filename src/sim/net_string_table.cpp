@@ -55,7 +55,8 @@ std::string expand(uint32_t id, const std::vector<std::string>& args) {
     std::string out = tag(id) + " ";
     const std::string* text = lookup(id);
     if (!text) return out;
-    for (size_t i = 0; i < text->size(); ++i) {
+    const size_t limit = out.size() + MaxExpandedText;
+    for (size_t i = 0; i < text->size() && out.size() < limit; ++i) {
         char c = (*text)[i];
         if (c == '%') {
             if (++i >= text->size()) break;
@@ -68,7 +69,7 @@ std::string expand(uint32_t id, const std::vector<std::string>& args) {
                     const size_t space = copy.find(' ');
                     copy = space == std::string::npos ? std::string() : copy.substr(space + 1);
                 }
-                out += copy;
+                out.append(copy, 0, limit - out.size());
                 continue;
             }
         }

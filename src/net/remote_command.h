@@ -3,7 +3,8 @@
 // the first, has %1-%9 replaced by the arguments after it
 // (NetStringTable::expandString). A '%' before any other character is
 // dropped and the character kept; a missing argument expands to nothing.
-// Torch carries tags as their text, so the result stays plain text.
+// Torch carries tags as their text, so the result stays plain text. Each
+// result is cut at NetStrings::MaxExpandedText.
 #include "sim/net_string_table.h"
 #include <string>
 #include <vector>
@@ -12,14 +13,15 @@ namespace RemoteCommand {
 
 inline std::string expand(const std::string& text, const std::vector<std::string>& args, size_t first) {
     std::string out;
-    for (size_t i = 0; i < text.size(); ++i) {
+    for (size_t i = 0; i < text.size() && out.size() < NetStrings::MaxExpandedText; ++i) {
         char c = text[i];
         if (c == '%') {
             if (++i >= text.size()) break;
             c = text[i];
             if (c >= '1' && c <= '9') {
                 const size_t index = first + (size_t)(c - '1');
-                if (index < args.size()) out += args[index];
+                if (index < args.size())
+                    out.append(args[index], 0, NetStrings::MaxExpandedText - out.size());
                 continue;
             }
         }

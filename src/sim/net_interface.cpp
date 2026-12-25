@@ -11,6 +11,7 @@
 #include "net/v12_protocol.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
+#include "script/console_extras.h"
 #include "core/console.h"
 #include "core/hook_options.h"
 #include "core/t2_version.h"
@@ -1146,15 +1147,13 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
     // BanList::export(filename): written where export() writes (the
     // output folder's mod), one addAbsolute line per ban.
     ts.registerNative("BanList::export", [](const std::vector<VMValue>& args) -> VMValue {
-        const std::string outDir = Console::instance().getStringVariable("outputDir", "");
-        if (outDir.empty() || args.empty()) return VMValue("");
-        const std::string modPath = Console::instance().getStringVariable("modPath", "base");
-        const std::filesystem::path path = std::filesystem::path(outDir) / modPath / args[0].toString();
+        const std::filesystem::path path = args.empty() ? std::string() : scriptOutputPath(args[0].toString());
+        if (path.empty()) return VMValue("");
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
         if (FILE* f = std::fopen(path.string().c_str(), "wb")) {
             for (const BanInfo& b : banList())
-                std::fprintf(f, "BanList::addAbsolute(%d, \"%s\", %d);\r\n", b.uniqueId, b.transportAddress.c_str(),
+                std::fprintf(f, "BanList::addAbsolute(%d, \"%s\", %d);\r\n", b.uniqueId, consoleExpandEscape(b.transportAddress).c_str(),
                              b.bannedUntil);
             std::fclose(f);
         }

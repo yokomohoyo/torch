@@ -29,6 +29,9 @@ inline std::string tag(uint32_t id) { return std::string(1, TagPrefix) + std::to
 
 // NetStringTable::expandString: "\x01<id> " then the text with %1-%9
 // replaced by args (tags in args contribute their text after the space).
+// Expanded text is cut at MaxExpandedText: every argument can repeat the ones
+// after it, so a small packet could otherwise grow to gigabytes.
+constexpr size_t MaxExpandedText = 4096;
 std::string expand(uint32_t id, const std::vector<std::string>& args);
 
 } // namespace NetStrings

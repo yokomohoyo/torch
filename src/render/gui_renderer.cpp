@@ -3288,7 +3288,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         if (tabPos != std::string::npos) {
                             flushSpan(spans, cur);
                             cur.isLink = true;
-                            cur.linkTarget = tag.substr(tabPos + (tag[tabPos]=='\\'?5:1));
+                            cur.linkTarget = tag.substr(std::min(tag.size(), tabPos + (tag[tabPos]=='\\'?5:1)));
                         }
                     }
                     else if (tag == "/a") { flushSpan(spans, cur); cur.isLink = false; cur.linkTarget.clear(); }
@@ -3343,12 +3343,6 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         const bool pct = tag[7] == '%';
                         const float v = (float)atof(tag.substr(pct ? 9 : 8).c_str());
                         cur.rmargin = pct ? mlWidth * v / 100.0f : v;
-                    }
-                    else if (tag.substr(0, 8) == "BITMAP:") {
-                        flushSpan(spans, cur);
-                        RichSpan imgSpan;
-                        imgSpan.bitmap = tag.substr(8);
-                        spans.push_back(imgSpan);
                     }
                 } else if (src[i] == '\n' || src[i] == '\t') {
                     flushSpan(spans, cur);

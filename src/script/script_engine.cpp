@@ -3323,10 +3323,9 @@ bool ScriptEngine::init() {
         if (!sobj) return VMValue(0);
         std::vector<uint8_t> data;
         if (!Engine::instance().fs().readFile(path.c_str(), data)) {
-            const std::string outDir = Console::instance().getStringVariable("outputDir", "");
-            const std::string modPath = Console::instance().getStringVariable("modPath", "base");
-            if (outDir.empty()) return VMValue(0);
-            std::ifstream file(outDir + "/" + modPath + "/" + path, std::ios::binary);
+            const std::string outputFile = scriptOutputPath(path);
+            if (outputFile.empty()) return VMValue(0);
+            std::ifstream file(outputFile, std::ios::binary);
             if (!file) return VMValue(0);
             data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         }
@@ -3388,24 +3387,12 @@ bool ScriptEngine::init() {
                 // FileObject: flush the accumulated buffer to disk. openForAppend
                 // preloads existing content into the buffer, so a full-buffer
                 // write is equivalent to appending.
-                std::string path = pit->second.toString();
-                std::string outDir = Console::instance().getStringVariable("outputDir", "");
-                std::string modPath = Console::instance().getStringVariable("modPath", "base");
-                std::string fullPath;
-                if (!path.empty() && path[0] == '/') {
-                    fullPath = path;
-                } else if (!outDir.empty()) {
-                    // Same root the engine uses for prefs/ exports
-                    fullPath = outDir + "/" + modPath + "/" + path;
-                } else {
-                    fullPath = path;
-                }
-                auto slash = fullPath.rfind('/');
-                if (slash != std::string::npos) {
-                    std::string dir = fullPath.substr(0, slash);
-                    struct stat st; if (stat(dir.c_str(), &st) != 0) mkdir(dir.c_str(), 0755);
-                }
-                FILE* f = fopen(fullPath.c_str(), "w");
+                // Same root the engine uses for prefs/ exports.
+                const std::string fullPath = scriptOutputPath(pit->second.toString());
+                std::error_code ec;
+                if (!fullPath.empty())
+                    std::filesystem::create_directories(std::filesystem::path(fullPath).parent_path(), ec);
+                FILE* f = fullPath.empty() ? nullptr : fopen(fullPath.c_str(), "w");
                 if (f) { fwrite(dit->second.str.data(), 1, dit->second.str.size(), f); fclose(f); }
             }
             sobj->internals.erase("__fo_data");
@@ -4632,19 +4619,15 @@ bool ScriptEngine::init() {
             for (auto& ch : a) ch = (char)tolower((unsigned char)ch);
             append = (a == "true" || a == "1");
         }
-        // Build full path in outputDir
-        std::string outDir = Console::instance().getStringVariable("outputDir", "");
-        if (outDir.empty()) return VMValue(0);
-        std::string modPath = Console::instance().getStringVariable("modPath", "base");
         // export always writes to modPath (not base) — output goes to active mod
-        std::string fullPath = outDir + "/" + modPath + "/" + filePath;
-        // Create parent directory
-        auto slash = fullPath.rfind('/');
-        if (slash != std::string::npos) {
-            std::string dir = fullPath.substr(0, slash);
-            std::error_code ec;
-            std::filesystem::create_directories(dir, ec);
+        const std::string fullPath = scriptOutputPath(filePath);
+        if (fullPath.empty()) {
+            Console::instance().printf(LogLevel::Error, "export: invalid output path '%s'", filePath.c_str());
+            return VMValue(0);
         }
+        // Create parent directory
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(fullPath).parent_path(), ec);
         if (fullPath.find("ClientPrefs") != std::string::npos && !clientPrefsExportAllowed()) {
             Console::instance().printf(LogLevel::Info,
                 "export: skipping ClientPrefs write (no init script loaded prefs)");
@@ -4666,7 +4649,11 @@ bool ScriptEngine::init() {
                 ? strncasecmp(name, prefix.c_str(), prefix.size()) == 0
                 : strcasecmp(name, prefix.c_str()) == 0;
             if (match) {
-                fprintf(f, "%s = \"%s\";\n", name, item.value.c_str());
+                // The file is run as script when it is loaded, and names and
+                // values can hold text other players sent.
+                const std::string source = consoleVariableSource(name);
+                if (!source.empty())
+                    fprintf(f, "%s = \"%s\";\n", source.c_str(), consoleExpandEscape(item.value).c_str());
             }
         });
         fclose(f);
@@ -5033,8 +5020,9 @@ bool ScriptEngine::init() {
         std::string cmd = Console::instance().getStringVariable("nodePath");
         if (cmd.empty()) cmd = "node";
         std::string compilerScript = Console::instance().getStringVariable("compilerScript");
-        if (compilerScript.empty())
-            compilerScript = Console::instance().getStringVariable("$compilerScript");
+        // Not a script global: scripts must not choose what node runs.
+        if (const char* chosen = std::getenv("TORCH_DSO_COMPILER"); compilerScript.empty() && chosen)
+            compilerScript = chosen;
         if (compilerScript.empty()) {
             namespace fs = std::filesystem;
             std::vector<fs::path> candidates;
@@ -5044,10 +5032,12 @@ bool ScriptEngine::init() {
                 candidates.push_back(bin / ".." / "share" / "torch" / "torque-dso.js");
                 candidates.push_back(bin / ".." / "torque-dso.js");
             }
-            candidates.emplace_back("torque-dso.js");
             for (const auto& candidate : candidates) {
                 std::error_code ec;
-                if (fs::is_regular_file(candidate, ec)) {
+                // Scripts can write below the working folder, so a compiler
+                // there may be one of theirs.
+                if (fs::is_regular_file(candidate, ec) &&
+                    !TorchPath::staysWithinRoot(".", candidate.string().c_str())) {
                     compilerScript = candidate.string();
                     break;
                 }
@@ -7644,6 +7634,13 @@ bool ScriptEngine::init() {
         CURL* curl=curl_easy_init();
         if (!curl) return result;
         curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
+        // libcurl would also open file:// and other schemes.
+#if LIBCURL_VERSION_NUM >= 0x075500
+        const CURLcode limited=curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"http,https");
+#else
+        const CURLcode limited=curl_easy_setopt(curl,CURLOPT_PROTOCOLS,(long)(CURLPROTO_HTTP|CURLPROTO_HTTPS));
+#endif
+        if (limited!=CURLE_OK) { result.result=limited; curl_easy_cleanup(curl); return result; }
         curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
         curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,3000L);
         curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,8000L);
@@ -13337,15 +13334,10 @@ bool ScriptEngine::init() {
     // "// Tribes 2 Input Map File" for isMapFile() validation.
     auto deviceName = actionMapDeviceName;
     auto actionMapWrite = [&s_actionBinds, deviceName](const std::string& objName, const std::string& path, bool append) -> int {
-        std::string outDir = Console::instance().getStringVariable("outputDir", "");
-        if (outDir.empty()) return 0;
-        std::string modPath = Console::instance().getStringVariable("modPath", "base");
-        std::string fullPath = outDir + "/" + modPath + "/" + path;
-        auto slash = fullPath.rfind('/');
-        if (slash != std::string::npos) {
-            std::string dir = fullPath.substr(0, slash);
-            struct stat st; if (stat(dir.c_str(), &st) != 0) mkdir(dir.c_str(), 0755);
-        }
+        const std::string fullPath = scriptOutputPath(path);
+        if (fullPath.empty()) return 0;
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(fullPath).parent_path(), ec);
         FILE* f = fopen(fullPath.c_str(), append ? "a" : "w");
         if (!f) return 0;
         if (!append) fprintf(f, "// Tribes 2 Input Map File\n// ActionMap: %s\n", objName.c_str());
@@ -13671,9 +13663,11 @@ bool ScriptEngine::init() {
         std::string objName = args[0].toString();
         auto* sobj = ScriptEngine::instance().findObject(objName.c_str());
         if (!sobj) return VMValue(0);
+        const std::string path = args.size() > 1 ? args[1].toString() : "";
+        if (scriptOutputPath(path).empty()) return VMValue(0);
         sobj->internals["__fo_data"] = VMValue(std::string());
         sobj->internals["__fo_pos"] = VMValue(0);
-        sobj->internals["__fo_path"] = VMValue(args.size() > 1 ? args[1].toString() : "");
+        sobj->internals["__fo_path"] = VMValue(path);
         return VMValue(1);
     });
 
@@ -13683,7 +13677,7 @@ bool ScriptEngine::init() {
         std::string objName = args[0].toString();
         std::string path = args.size() > 1 ? args[1].toString() : "";
         auto* sobj = ScriptEngine::instance().findObject(objName.c_str());
-        if (!sobj) return VMValue(0);
+        if (!sobj || scriptOutputPath(path).empty()) return VMValue(0);
         // Try to read existing content
         std::vector<uint8_t> data;
         if (Engine::instance().fs().readFile(path.c_str(), data)) {

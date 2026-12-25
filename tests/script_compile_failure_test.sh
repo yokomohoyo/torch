@@ -10,10 +10,11 @@ cleanup() {
     rm -rf "$root"
 }
 trap cleanup EXIT
+export TORCH_DSO_COMPILER=/bin/false
 
 mkdir -p "$root/base/scripts"
 printf 'function CompileProbe() { return "source"; }\n' >"$root/base/scripts/compile.cs"
-printf '$compilerScript = "/bin/false"; echo(compile("scripts/compile.cs")); quit();\n' >"$root/base/scripts/driver.cs"
+printf 'echo(compile("scripts/compile.cs")); quit();\n' >"$root/base/scripts/driver.cs"
 
 Xvfb "$display" -screen 0 1024x768x24 -ac >/dev/null 2>&1 &
 xvfb_pid=$!
