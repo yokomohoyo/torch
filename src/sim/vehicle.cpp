@@ -1010,7 +1010,16 @@ bool VehicleObject::resolveCollision(Rigid::State& ns, const std::vector<Contact
     bool collided = false, colliding;
     const float collisionTol=collisionTolerance();
     const float contactTol=contactTolerance();
+    // Between opposed surfaces a full bounce (bodyRestitution 1) never
+    // settles; ordinary ones take under 500 rounds even at 0.5.
+    constexpr int MaxRounds = 1000;
+    int rounds = 0;
     do {
+        if (++rounds > MaxRounds) {
+            ns.linVelocity = ns.linMomentum = {0, 0, 0};
+            ns.angVelocity = ns.angMomentum = {0, 0, 0};
+            break;
+        }
         colliding = false;
         for (const auto& c : contacts) {
             if (c.distance >= collisionTol) continue;
@@ -1273,10 +1282,8 @@ void FlyingVehicleObject::updateMove(const ClientMoveIn* m) {
     // The mission area's flight ceiling: thrust fades above it, and is 0 at
     // ceiling + range.
     ceilingFactor = 1.0f;
-    ScriptObject* area = nullptr;
-    for (auto& [name, object] : ScriptEngine::instance().objects)
-        if (object && strcasecmp(object->className.c_str(), "MissionArea") == 0 &&
-            strcasecmp(object->name.c_str(), "MissionArea") == 0) { area = object; break; }
+    ScriptObject* area = ScriptEngine::instance().findObject("MissionArea");
+    if (area && strcasecmp(area->className.c_str(), "MissionArea") != 0) area = nullptr;
     if (area) {
         const float flightCeiling = Fields::f32(area, "flightCeiling", 2000);
         const float ceilingRange = Fields::f32(area, "flightCeilingRange", 50);

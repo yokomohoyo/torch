@@ -140,6 +140,16 @@ protected:
     float elasticity = 0.999f, friction = 0.3f, drag = 0, density = 1, gravityMod = 1;
 };
 
+// FlareProjectile: a grenade that missiles may follow instead of their
+// target. The live ones are listed for them.
+class FlareProjectileObject : public GrenadeProjectileObject {
+public:
+    FlareProjectileObject();
+    ~FlareProjectileObject() override;
+    void onRemove() override;
+    static const std::vector<FlareProjectileObject*>& live();
+};
+
 // EnergyProjectile (projEnergy.cc, retail): a grenade that mirrors off the
 // world until armed and explodes on anything dynamic.
 class EnergyProjectileObject : public GrenadeProjectileObject {

@@ -428,6 +428,20 @@ uint32_t LinearProjectileObject::packUpdate(GameConnection& connection, uint32_t
 
 // ─── GrenadeProjectile ───────────────────────────────────────
 
+namespace {
+std::vector<FlareProjectileObject*>& liveFlares() {
+    static std::vector<FlareProjectileObject*> flares;
+    return flares;
+}
+}
+FlareProjectileObject::FlareProjectileObject() : GrenadeProjectileObject("FlareProjectile") { liveFlares().push_back(this); }
+FlareProjectileObject::~FlareProjectileObject() { std::erase(liveFlares(), this); }
+void FlareProjectileObject::onRemove() {
+    std::erase(liveFlares(), this);
+    GrenadeProjectileObject::onRemove();
+}
+const std::vector<FlareProjectileObject*>& FlareProjectileObject::live() { return liveFlares(); }
+
 void GrenadeProjectileObject::onAddServer() {
     // GrenadeProjectileData::onAdd.
     const int armingDelayMS = tickRound(std::max(dataS32("armingDelayMS", 3000), 250));
@@ -720,10 +734,9 @@ bool SeekerProjectileObject::getTarget(Point3F& out) {
         ScriptObject* best = nullptr;
         float bestDist = 1e8f;
         const Point3F pos = getPosition();
-        for (auto& [key, object] : ScriptEngine::instance().objects) {
-            if (!object || !EngineClasses::isA(object->className, "FlareProjectile")) continue;
-            auto* flare = dynamic_cast<GrenadeProjectileObject*>(object->engine.get());
-            if (!flare || flare->homingCount != 0) continue;
+        for (FlareProjectileObject* flare : FlareProjectileObject::live()) {
+            ScriptObject* object = flare->script;
+            if (!object || flare->homingCount != 0) continue;
             const Point3F delta = sub(flare->getPosition(), pos);
             const float dist = len(delta);
             if (dist > d.flareDistance || dist > bestDist) continue;
@@ -1145,7 +1158,7 @@ void registerProjectileNatives(TorqueScript& ts) {
     EngineObjects::registerClass("LinearFlareProjectile",
                                  [] { return std::make_shared<LinearProjectileObject>("LinearFlareProjectile"); });
     EngineObjects::registerClass("GrenadeProjectile", [] { return std::make_shared<GrenadeProjectileObject>(); });
-    EngineObjects::registerClass("FlareProjectile", [] { return std::make_shared<GrenadeProjectileObject>("FlareProjectile"); });
+    EngineObjects::registerClass("FlareProjectile", [] { return std::make_shared<FlareProjectileObject>(); });
     EngineObjects::registerClass("EnergyProjectile", [] { return std::make_shared<EnergyProjectileObject>(); });
     EngineObjects::registerClass("BombProjectile", [] { return std::make_shared<BombProjectileObject>(); });
     EngineObjects::registerClass("SeekerProjectile", [] { return std::make_shared<SeekerProjectileObject>(); });

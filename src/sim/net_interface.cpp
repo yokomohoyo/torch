@@ -30,9 +30,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <strings.h>
 #include <vector>
 #include <ctime>
@@ -171,8 +175,10 @@ std::string addressToString(const Address& a) {
 }
 
 // Net::stringToAddress: "IP:" optional, "host[:port]", the port 28000 when
-// left out; "broadcast"; a dotted address or a host name.
-bool stringToAddress(std::string text, Address& out) {
+// left out; "broadcast"; a dotted address or a host name. A host name is
+// left in `lookup` for the caller to resolve; the port is already set.
+bool stringToAddress(std::string text, Address& out, std::string& lookup) {
+    lookup.clear();
     if (text.size() >= 3 && strncasecmp(text.c_str(), "ip:", 3) == 0) text.erase(0, 3);
     if (text.size() >= 4 && strncasecmp(text.c_str(), "ipx:", 4) == 0) return false;
     if (text.size() > 255) return false;
@@ -191,13 +197,8 @@ bool stringToAddress(std::string text, Address& out) {
         if (inet_aton(host.c_str(), &parsed)) {
             address.ip = parsed.s_addr;
         } else {
-            addrinfo hints{};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_DGRAM;
-            addrinfo* result = nullptr;
-            if (host.empty() || getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return false;
-            address.ip = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr.s_addr;
-            freeaddrinfo(result);
+            if (host.empty()) return false;
+            lookup = host;
         }
     }
     address.port = hasPort ? (uint16_t)std::atoi(portString.c_str()) : DefaultPort;
@@ -234,12 +235,12 @@ void updateUpnpHosting(double now) {
     opts.setMappedWanAddress(upnp.address());
 }
 
-int openUdpSocket(int port) {
+int openUdpSocket(int port, in_addr_t bindAddress = htonl(INADDR_ANY)) {
     const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     sockaddr_in local{};
     local.sin_family = AF_INET;
-    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_addr.s_addr = bindAddress;
     local.sin_port = htons((uint16_t)port);
     int size = 32768, on = 1;
     bool ok = bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof local) == 0;
@@ -264,6 +265,32 @@ void sendFromPort(const Address& to, const std::vector<uint8_t>& packet) { sendP
 void sendFromClient(const Address& to, const std::vector<uint8_t>& packet) { sendPacket(gClientSocket, to, packet); }
 
 uint32_t virtualMilliseconds() { return (uint32_t)(uint64_t)(Timer::now() * 1000.0); }
+
+// A connect sequence proves its holder receives at the address it claims, so
+// it must not be guessable (retail used the clock).
+uint32_t randomSequence() {
+    static std::random_device random;
+    return (uint32_t)random();
+}
+
+// Whether a line that anyone's packet can cause may still go to the log.
+bool strangerLogAllowed() {
+    constexpr uint32_t Window = 60000, MaxLines = 100;
+    static uint32_t windowStart = 0, lines = 0, dropped = 0;
+    const uint32_t now = virtualMilliseconds();
+    if (now - windowStart >= Window) {
+        if (dropped)
+            Console::instance().printf(LogLevel::Info, "%u more connection messages were not logged", dropped);
+        windowStart = now;
+        lines = dropped = 0;
+    }
+    if (lines >= MaxLines) {
+        ++dropped;
+        return false;
+    }
+    ++lines;
+    return true;
+}
 
 TorqueScript* script() { return ScriptEngine::exists() ? ScriptEngine::instance().ts() : nullptr; }
 
@@ -388,7 +415,7 @@ void deleteConnection(ScriptObject* object) {
 // Connect request and server response structures.
 
 struct ConnectRequest {
-    enum State { NotConnecting, Challenging, Connecting } state = NotConnecting;
+    enum State { NotConnecting, Resolving, Challenging, Connecting } state = NotConnecting;
     uint32_t clientConnectSequence = 0;
     uint32_t serverConnectSequence = 0;
     uint32_t protocolVersion = 0;
@@ -399,6 +426,31 @@ struct ConnectRequest {
     std::string password;
     std::vector<std::string> argv;
 } gConnectRequest;
+
+// The lookup of the server's host name, on its own thread: it can take many
+// seconds. Not valid when the address was unusable to begin with.
+std::future<std::optional<uint32_t>> gHostLookup;
+uint32_t gHostLookupStart = 0;
+
+void startHostLookup(const std::string& host) {
+    std::packaged_task<std::optional<uint32_t>()> task([host]() -> std::optional<uint32_t> {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* result = nullptr;
+        if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return std::nullopt;
+        const uint32_t ip = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr.s_addr;
+        freeaddrinfo(result);
+        return ip;
+    });
+    gHostLookup = task.get_future(); // letting go of it does not wait
+    gHostLookupStart = virtualMilliseconds();
+    try {
+        std::thread(std::move(task)).detach();
+    } catch (const std::system_error&) {
+        gHostLookup = {};
+    }
+}
 
 // TribesNext's native handshake, as the client runs it (won/tribesnext_native.h): the challenge request carries
 // the unlocked account, the server's reply is decrypted, and the connect request returns the proof.
@@ -454,7 +506,7 @@ void sendConnectChallengeRequest() {
 
 void sendConnectChallengeResponse(PendingConnect& p) {
     p.lastRecvTime = virtualMilliseconds();
-    Console::instance().printf(LogLevel::Info, "Sent challenge response");
+    if (strangerLogAllowed()) Console::instance().printf(LogLevel::Info, "Sent challenge response");
     sendFromPort(p.sourceAddress, V12::buildConnectChallengeResponse(p.serverConnectSequence, p.clientConnectSequence,
                                                                      CurrentProtocolVersion, false));
 }
@@ -528,8 +580,8 @@ void handleConnectChallengeRequest(const Address& source, V12BitStream& stream) 
     p.clientConnectSequence = clientConnectSequence;
     p.sourceAddress = source;
     p.clientProtocolVersion = protoVersion;
-    p.serverConnectSequence = virtualMilliseconds();
-    Console::instance().printf(LogLevel::Info, "Got challenge request");
+    p.serverConnectSequence = randomSequence();
+    if (strangerLogAllowed()) Console::instance().printf(LogLevel::Info, "Got challenge request");
     sendConnectChallengeResponse(p);
 }
 
@@ -601,7 +653,7 @@ void sendConnectAccept(const NetLink& link) {
     auto& engine = ScriptEngine::instance();
     ScriptObject* object = linkObject(link);
     const uint32_t id = object ? (uint32_t)engine.objectId(object) : 0;
-    Console::instance().printf(LogLevel::Info, "Sending connect accept: %u", id);
+    if (strangerLogAllowed()) Console::instance().printf(LogLevel::Info, "Sending connect accept: %u", id);
     sendFromPort(link.address, V12::buildConnectAccept(link.serverConnectSequence, link.clientConnectSequence,
                                                        CurrentProtocolVersion, id));
 }
@@ -609,7 +661,8 @@ void sendConnectAccept(const NetLink& link) {
 void handleConnectRequest(const Address& address, V12BitStream& stream) {
     if (!SimState::server().allowConnections) return;
     const std::string addressString = addressToString(address);
-    Console::instance().printf(LogLevel::Info, "Connection request from: %s", addressString.c_str());
+    if (strangerLogAllowed())
+        Console::instance().printf(LogLevel::Info, "Connection request from: %s", addressString.c_str());
 
     const uint32_t serverConnectSequence = stream.readU32();
     const uint32_t clientConnectSequence = stream.readU32();
@@ -806,17 +859,18 @@ void handleConnectChallengeReject(const Address& address, V12BitStream& stream) 
 }
 
 void handleDisconnect(const Address& address, V12BitStream& stream, bool serverConnection) {
-    Console::instance().printf(LogLevel::Info, "Got disconnect packet.");
+    // Only the peer of a connection can end it, or have its words logged.
     NetLink* link = findLink(address, serverConnection);
+    if (!link) return;
     const uint32_t serverConnectSequence = stream.readU32();
     const uint32_t clientConnectSequence = stream.readU32();
     const std::string reason = stream.readHuffmanString();
-    if (!stream.failed() && !reason.empty())
-        Console::instance().printf(LogLevel::Info, "Disconnect reason: %s", reason.c_str());
-    if (!link || stream.failed()) return;
+    if (stream.failed()) return;
     if (link->clientConnectSequence != clientConnectSequence ||
         link->serverConnectSequence != serverConnectSequence)
         return;
+    Console::instance().printf(LogLevel::Info, "Got disconnect packet.");
+    if (!reason.empty()) Console::instance().printf(LogLevel::Info, "Disconnect reason: %s", reason.c_str());
     ScriptObject* object = linkObject(*link);
     if (!object) return;
     // OK, it's gone.
@@ -1025,6 +1079,29 @@ void receiveAll(int& fd, bool portSocket) {
     }
 }
 
+// connect() to a host name: go on once its address is known.
+void checkHostLookup() {
+    if (gConnectRequest.state != ConnectRequest::Resolving) return;
+    constexpr uint32_t LookupTimeout = 12000;
+    std::optional<uint32_t> ip;
+    if (gHostLookup.valid()) {
+        if (gHostLookup.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            ip = gHostLookup.get();
+        else if (virtualMilliseconds() - gHostLookupStart < LookupTimeout)
+            return;
+        gHostLookup = {};
+    }
+    if (!ip) {
+        Console::instance().printf(LogLevel::Warn, "The server's address could not be found");
+        gConnectRequest.state = ConnectRequest::NotConnecting;
+        execute("onConnectRequestTimedOut");
+        return;
+    }
+    gConnectRequest.serverAddress.ip = *ip;
+    gConnectRequest.state = ConnectRequest::Challenging;
+    sendConnectChallengeRequest();
+}
+
 // dispatchCheckTimeouts.
 void checkTimeouts() {
     static uint32_t lastTimeoutCheckTime = 0;
@@ -1152,6 +1229,7 @@ void netInterfaceProcess(double now) {
     receiveAll(gPortSocket, true);
     receiveAll(gClientSocket, false);
     checkPacketErrors();
+    checkHostLookup();
     checkTimeouts();
     sendMasterHeartbeat();
 }
@@ -1195,7 +1273,7 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
     });
     using Args = std::vector<VMValue>;
     // main.cc cSetNetPort: Net::openPort(port) closes the port and binds
-    // the new one on every interface.
+    // the new one, on every interface unless $Host::BindAddress names one.
     ts.registerNative("setNetPort", [](const Args& args) -> VMValue {
         const int port = args.empty() ? 0 : args[0].toInt();
         stopUpnpHosting();
@@ -1204,13 +1282,28 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
             close(gPortSocket);
             gPortSocket = -1;
         }
-        gPortSocket = openUdpSocket(port);
+        in_addr bindAddress{};
+        bindAddress.s_addr = htonl(INADDR_ANY);
+        std::string wanted = port > 0 ? global("$Host::BindAddress") : std::string();
+        wanted.erase(0, wanted.find_first_not_of(" \t"));
+        wanted.erase(wanted.find_last_not_of(" \t") + 1);
+        if (!wanted.empty() && inet_pton(AF_INET, wanted.c_str(), &bindAddress) != 1) {
+            // Never fall back to every interface behind the host's back.
+            Console::instance().printf(LogLevel::Error,
+                "$Host::BindAddress \"%s\" is not an IP address: the server's port stays closed", wanted.c_str());
+            return VMValue("");
+        }
+        gPortSocket = openUdpSocket(port, bindAddress.s_addr);
         if (gPortSocket >= 0) {
             // Retail also calls setNetPort(0) when only browsing/joining. Never
             // expose that socket, or an invalid value wrapped to uint16_t.
             if (port > 0 && port <= UINT16_MAX)
                 gHostingBinding = net::UpnpGameBinding::fromSocket(gPortSocket);
-            Console::instance().printf(LogLevel::Info, "UDP initialized on port %d", port);
+            Console::instance().printf(LogLevel::Info, "UDP initialized on port %d%s%s", port, wanted.empty() ? "" : ", address ",
+                                       wanted.c_str());
+        } else if (!wanted.empty()) {
+            Console::instance().printf(LogLevel::Error,
+                "Unable to open port %d on $Host::BindAddress %s -- error %d", port, wanted.c_str(), errno);
         } else {
             Console::instance().printf(LogLevel::Info, "Unable to initialize UDP -- error %d", errno);
         }
@@ -1219,9 +1312,11 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
     // cConnect(addr, password, args...).
     ts.registerNative("connect", [](const Args& args) -> VMValue {
         if (args.empty()) return VMValue("");
-        gConnectRequest.state = ConnectRequest::Challenging;
-        gConnectRequest.clientConnectSequence = virtualMilliseconds();
-        if (!stringToAddress(args[0].toString(), gConnectRequest.serverAddress)) return VMValue("");
+        gConnectRequest.state = ConnectRequest::Resolving;
+        gConnectRequest.clientConnectSequence = randomSequence();
+        gHostLookup = {};
+        std::string host;
+        const bool usable = stringToAddress(args[0].toString(), gConnectRequest.serverAddress, host);
         gConnectRequest.protocolVersion = CurrentProtocolVersion;
         gConnectRequest.password = args.size() > 1 ? args[1].toString().substr(0, MaxPasswordLength) : std::string();
         gConnectRequest.argv.clear();
@@ -1234,7 +1329,13 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
         }
         gConnectRequest.sendCount = 0;
         gConnectRequest.authenticated = false;
-        sendConnectChallengeRequest();
+        if (usable && host.empty()) {
+            gConnectRequest.state = ConnectRequest::Challenging;
+            sendConnectChallengeRequest();
+        } else if (usable) {
+            startHostLookup(host);
+        }
+        // An unusable address is reported by checkHostLookup.
         return VMValue("");
     });
     // SimObject::delete on a connection runs GameConnection::onRemove.

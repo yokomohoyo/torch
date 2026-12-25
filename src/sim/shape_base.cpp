@@ -950,6 +950,19 @@ uint32_t ShapeBase::getImageFireState(uint32_t slot) const {
 void ShapeBase::setImageState(uint32_t slot, uint32_t newState, bool force) {
     MountedImage& image = images[slot];
     if (!image.dataBlock || newState >= (uint32_t)ShapeBaseImageData::MaxStates) return;
+    // States that lead straight back to each other would never end.
+    if (imageStateDepth >= 2 * ShapeBaseImageData::MaxStates) {
+        if (!imageLoopWarned)
+            Console::instance().printf(LogLevel::Warn, "%s: the states of a mounted image loop without waiting",
+                                       script ? script->className.c_str() : "ShapeBase");
+        imageLoopWarned = true;
+        return;
+    }
+    struct Depth {
+        int& count;
+        explicit Depth(int& c) : count(c) { ++count; }
+        ~Depth() { --count; }
+    } depth(imageStateDepth);
     // Scripts called below may remount or unmount the slot; the state data
     // stays with this datablock.
     const std::shared_ptr<const ShapeBaseImageData> imageData = image.dataBlock;

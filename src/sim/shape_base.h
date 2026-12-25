@@ -264,6 +264,8 @@ public:
     bool getImageLoadedState(uint32_t slot) const;
     void setImageState(uint32_t slot, uint32_t state, bool force = false);
     void updateImageState(uint32_t slot, float dt);
+    int imageStateDepth = 0;       // setImageState calls in flight
+    bool imageLoopWarned = false;
     uint32_t getImageFireState(uint32_t slot) const;
 
     // Transforms (row-major, translation in column 3). See shape_base.cpp

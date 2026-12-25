@@ -137,6 +137,32 @@ struct TorqueScript::Impl {
     // GUI parent-child tracking (persists across expressions within a file)
     std::vector<ScriptObject*> guiParentStack;
 
+    // The reader calls itself for everything nested, so the depth of a script
+    // is limited by the stack it uses, counted from the outermost script on.
+    int nestingDepth = 0;
+    bool nestingFailed = false;
+    const char* stackBase = nullptr;
+    struct Nesting {
+        Impl& impl;
+        explicit Nesting(Impl& i) : impl(i) {
+            if (impl.nestingDepth++ == 0) impl.stackBase = reinterpret_cast<const char*>(this);
+        }
+        ~Nesting() {
+            if (--impl.nestingDepth == 0) impl.nestingFailed = false;
+        }
+        // Reports it and skips the rest of the script.
+        bool tooDeep() {
+            constexpr ptrdiff_t MaxStack = 4 << 20; // half of the main thread's
+            const ptrdiff_t used = impl.stackBase - reinterpret_cast<const char*>(this);
+            if (used < MaxStack && used > -MaxStack) return false;
+            if (!impl.nestingFailed) impl.error("Too deeply nested");
+            impl.nestingFailed = true;
+            impl.running = false;
+            impl.tokenPos = impl.tokens.size();
+            return true;
+        }
+    };
+
     void writeBackVar(VMValue val) {
          if (evaluating && !lastFieldObj.empty() && !lastFieldName.empty()) {
             auto* obj = ScriptEngine::instance().findObject(lastFieldObj.c_str());
@@ -741,6 +767,7 @@ bool TorqueScript::Impl::match(TSTokenType type) {
 void TorqueScript::Impl::error(const std::string& msg) {
     errorOccurred = true;
     running = false;
+    if (nestingFailed) return; // the levels being left only repeat it
     Console::instance().printf(LogLevel::Error, "TS:%s(%d): %s",
         currentFile.c_str(), srcLine, msg.c_str());
     // Include the offending source so parse errors are actionable
@@ -785,6 +812,8 @@ VMValue TorqueScript::Impl::parseProgram() {
 
 VMValue TorqueScript::Impl::parseStatement() {
     if (!running) return {};
+    Nesting nesting(*this);
+    if (nesting.tooDeep()) return {};
 
     TSToken tok = peekToken();
     // A break line (the debugger's CodeBlock break points): every statement
@@ -1494,6 +1523,8 @@ VMValue TorqueScript::Impl::parseExpression() {
 }
 
 VMValue TorqueScript::Impl::parseAssignment() {
+    Nesting nesting(*this);
+    if (nesting.tooDeep()) return {};
     lastFieldObj.clear();
     lastFieldName.clear();
     VMValue lhs = parseTernary();
@@ -1530,7 +1561,7 @@ VMValue TorqueScript::Impl::parseAssignment() {
         else if (op.type == TSTokenType::MinusEq) { val = VMValue(lhs.toDouble() - rhs.toDouble()); }
         else if (op.type == TSTokenType::StarEq) { val = VMValue(lhs.toDouble() * rhs.toDouble()); }
          else if (op.type == TSTokenType::SlashEq) { val = rhs.toDouble() != 0 ? VMValue(lhs.toDouble() / rhs.toDouble()) : VMValue(0); }
-         else if (op.type == TSTokenType::PercentEq) { val = rhs.toInt() != 0 ? VMValue(lhs.toInt() % rhs.toInt()) : VMValue(0); }
+         else if (op.type == TSTokenType::PercentEq) { val = VMValue(scriptModulo(lhs.toInt(), rhs.toInt())); }
          else if (op.type == TSTokenType::BitAndEq) { val = VMValue(lhs.toInt() & rhs.toInt()); }
          else if (op.type == TSTokenType::BitOrEq) { val = VMValue((double)(lhs.toInt() | rhs.toInt())); }
          else if (op.type == TSTokenType::BitXorEq) { val = VMValue(lhs.toInt() ^ rhs.toInt()); }
@@ -1565,6 +1596,8 @@ VMValue TorqueScript::Impl::parseAssignment() {
 }
 
 VMValue TorqueScript::Impl::parseTernary() {
+    Nesting nesting(*this);
+    if (nesting.tooDeep()) return {};
     VMValue cond = parseLogicalOr();
     if (match(TSTokenType::Question)) {
         const bool savedEvaluating = evaluating;
@@ -1752,7 +1785,7 @@ VMValue TorqueScript::Impl::parseMultiplicative() {
         switch (op) {
             case TSTokenType::Star: lhs = VMValue(lhs.toDouble() * rhs.toDouble()); break;
             case TSTokenType::Slash: lhs = rhs.toDouble() != 0 ? VMValue(lhs.toDouble() / rhs.toDouble()) : VMValue(0); break;
-            case TSTokenType::Percent: lhs = rhs.toInt() != 0 ? VMValue(lhs.toInt() % rhs.toInt()) : VMValue(0); break;
+            case TSTokenType::Percent: lhs = VMValue(scriptModulo(lhs.toInt(), rhs.toInt())); break;
             default: break;
         }
     }
@@ -1760,6 +1793,8 @@ VMValue TorqueScript::Impl::parseMultiplicative() {
 }
 
 VMValue TorqueScript::Impl::parseUnary() {
+    Nesting nesting(*this);
+    if (nesting.tooDeep()) return {};
     if (peekToken().type == TSTokenType::Minus || peekToken().type == TSTokenType::Not ||
         peekToken().type == TSTokenType::Tilde || peekToken().type == TSTokenType::Plus) {
         TSTokenType op = nextToken().type;

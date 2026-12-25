@@ -31,6 +31,7 @@ if(WIN32)
     target_link_libraries(torch_win32 PUBLIC ws2_32 bcrypt crypt32)
     target_link_options(torch_win32 INTERFACE
         -static-libgcc -static-libstdc++ -Wl,--undefined=__wrap_read
+        -Wl,--stack,8388608 # as on Linux: scripts nest on the stack
         -Wl,--wrap=close,--wrap=read,--wrap=write,--wrap=open,--wrap=chmod,--wrap=rename,--wrap=atof,--wrap=strtod,--wrap=strtof)
     set(TORCH_WIN32_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/compat/win32/include)
     target_include_directories(torch_win32 INTERFACE ${TORCH_WIN32_INCLUDE})

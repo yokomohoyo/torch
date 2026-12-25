@@ -1289,8 +1289,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                 if (stack.size() >= 2) {
                     int32_t b = stack.top().toInt(); stack.pop();
                     int32_t a = stack.top().toInt(); stack.pop();
-                    if (a != 0) stack.push(VMValue(b % a));
-                    else stack.push(VMValue(0));
+                    stack.push(VMValue(scriptModulo(b, a)));
                 }
                 break;
             }
@@ -3563,7 +3562,7 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("mMod", [](const auto& args) -> VMValue {
         const int num = args.size() > 0 ? std::atoi(args[0].toString().c_str()) : 0;
         const int div = args.size() > 1 ? std::atoi(args[1].toString().c_str()) : 0;
-        return VMValue(div != 0 ? num % div : 0);
+        return VMValue(scriptModulo(num, div));
     });
     tsInstance->registerNative("mFloor", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue(0.0);

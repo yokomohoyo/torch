@@ -256,6 +256,21 @@ public:
 
 class FlyingVehiclePhysicsProbe final : public FlyingVehicleObject {
 public:
+    // Caught between two walls; the speed left over.
+    float bounceBetweenWalls(float restitution) {
+        Rigid::State state = rigid.state;
+        const Point3F c = rigid.worldCenterOfMass(state);
+        state.linVelocity = {10, 0, 0};
+        state.linMomentum = {10 * rigid.mass, 0, 0};
+        state.angVelocity = state.angMomentum = {0, 0, 0};
+        const float saved = rigid.restitution;
+        rigid.restitution = restitution;
+        const bool collided = resolveCollision(state, {{{c.x + 1, c.y, c.z}, {-1, 0, 0}, 0, ""},
+                                                       {{c.x - 1, c.y, c.z}, {1, 0, 0}, 0, ""}});
+        rigid.restitution = saved;
+        assert(collided);
+        return std::fabs(state.linVelocity.x);
+    }
     void setRollControl(float speed,float steeringInput) {
         rigid.state.linVelocity={speed,0,0};
         rigid.state.angMomentum={0,0,0};
@@ -7218,6 +7233,8 @@ int main() {
                              "new FlyingVehicle(TestT2FlyingMinRollV) { dataBlock = TestT2FlyingMinRoll; "
                              "position = \"5000 5000 5000\"; };");
         auto* flyingRollProbe=EngineObjects::get<FlyingVehiclePhysicsProbe>("TestT2FlyingMinRollV");
+        assert(flyingRollProbe && flyingRollProbe->bounceBetweenWalls(1.0f) == 0.0f); // never settles by itself
+        assert(flyingRollProbe->bounceBetweenWalls(0.4f) > 0.0f);
         assert(flyingRollProbe);
         flyingRollProbe->setRollControl(2.9f,1.0f);
         flyingRollProbe->updateForcesForProbe();
@@ -7915,6 +7932,102 @@ int main() {
         assert(pump([&] { return !ts->getGlobal("$netConnectReject").toString().empty(); }));
         assert(ts->getGlobal("$netConnectReject").toString() == "CR_SERVERFULL");
         assert(ts->getGlobal("$netAccepted").toInt() == 1);
+
+        // By host name: the lookup does not hold up the caller.
+        ts->setGlobal("$Host::MaxPlayers", VMValue(16));
+        ts->execute("function onConnectRequestTimedOut() { $netTimedOut++; }");
+        ts->callFunction("connect", {VMValue("localhost:" + std::to_string(port)), VMValue(""), VMValue("Named")});
+        assert(pump([&] { return ts->getGlobal("$netAccepted").toInt() == 2; }));
+        ts->execute("$netDrop = \"\"; ServerConnection.delete();");
+        assert(pump([&] { return !ts->getGlobal("$netDrop").toString().empty(); }));
+        // An address of no use is reported, and nobody else is called instead.
+        ts->callFunction("connect", {VMValue("ipx:1"), VMValue(""), VMValue("Nowhere")});
+        assert(ts->getGlobal("$netTimedOut").toInt() == 0);
+        assert(pump([&] { return ts->getGlobal("$netTimedOut").toInt() == 1; }));
+        assert(ts->getGlobal("$netAccepted").toInt() == 2);
+
+        {
+            const int raw = socket(AF_INET, SOCK_DGRAM, 0);
+            fcntl(raw, F_SETFL, O_NONBLOCK);
+            sockaddr_in server{};
+            server.sin_family = AF_INET;
+            server.sin_port = htons(port);
+            auto ask = [&](const std::vector<uint8_t>& request, uint32_t host, uint8_t* reply) {
+                server.sin_addr.s_addr = htonl(host);
+                sendto(raw, request.data(), request.size(), 0, reinterpret_cast<sockaddr*>(&server), sizeof server);
+                ssize_t got = -1;
+                for (int i = 0; i < 50 && got <= 0; ++i) {
+                    netInterfaceProcess(Timer::now());
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    got = recv(raw, reply, 1500, 0);
+                }
+                return got;
+            };
+            uint8_t reply[1500];
+            // The server's sequence cannot be told from the clock or the last one.
+            uint32_t sequences[2] = {};
+            for (uint32_t i = 0; i < 2; ++i) {
+                const ssize_t got = ask(V12::buildConnectChallengeRequest(V12::ProtocolVersion, 100 + i, "", nullptr),
+                                        INADDR_LOOPBACK, reply);
+                V12::ConnectChallengeResponse response;
+                assert(got > 0 && V12::readConnectChallengeResponse(reply, (size_t)got, response));
+                sequences[i] = response.serverSequence;
+            }
+            assert(sequences[0] - sequences[1] + 1000 > 2000);
+            // Strangers' packets leave a limited number of lines in the log.
+            static int lines = 0;
+            Console::instance().addLineListener([](const char*) { ++lines; });
+            const auto bye = V12::buildDisconnectPacket(1, 2, "words of a stranger");
+            const auto request = V12::buildConnectRequest(1, 2, V12::ProtocolVersion, false, {});
+            lines = 0;
+            server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            for (int i = 0; i < 300; ++i) {
+                sendto(raw, bye.data(), bye.size(), 0, reinterpret_cast<sockaddr*>(&server), sizeof server);
+                sendto(raw, request.data(), request.size(), 0, reinterpret_cast<sockaddr*>(&server), sizeof server);
+                if (i % 10 == 9) netInterfaceProcess(Timer::now());
+            }
+            assert(lines > 0 && lines <= 101);
+#ifndef _WIN32
+            // $Host::BindAddress: only that address is served, and no other instead.
+            const auto ping = V12::buildGameQuery(V12::OobGamePingRequest, 0, 0x77);
+            ts->setGlobal("$Host::BindAddress", VMValue("127.0.0.2"));
+            ts->callFunction("setNetPort", {VMValue((int)port)});
+            assert(ask(ping, INADDR_LOOPBACK + 1, reply) > 0);
+            assert(ask(ping, INADDR_LOOPBACK, reply) <= 0);
+            ts->setGlobal("$Host::BindAddress", VMValue("my network card"));
+            ts->callFunction("setNetPort", {VMValue((int)port)});
+            assert(ask(ping, INADDR_LOOPBACK, reply) <= 0);
+            ts->setGlobal("$Host::BindAddress", VMValue(""));
+            ts->callFunction("setNetPort", {VMValue((int)port)});
+            assert(ask(ping, INADDR_LOOPBACK, reply) > 0);
+#endif
+            close(raw);
+        }
+
+        // States that lead straight to each other end instead of nesting forever.
+        ts->execute(
+            "datablock ShapeBaseImageData(LoopImage) { };"
+            "LoopImage.stateName[0] = \"One\"; LoopImage.stateTransitionOnTimeout[0] = \"Two\"; LoopImage.stateTimeoutValue[0] = 0;"
+            "LoopImage.stateName[1] = \"Two\"; LoopImage.stateTransitionOnTimeout[1] = \"One\"; LoopImage.stateTimeoutValue[1] = 0;"
+            "LoopImage.stateScript[1] = \"onTwo\"; function LoopImage::onTwo(%data, %obj, %slot) { $loopTwos++; }"
+            "new Player(ImageLoopPlayer) { dataBlock = ImageArmor; };"
+            "ImageLoopPlayer.mountImage(LoopImage, 0); $loopMounted = ImageLoopPlayer.isImageMounted(LoopImage);"
+            "ImageLoopPlayer.delete();");
+        assert(ts->getGlobal("$loopMounted").toInt() == 1);
+        assert(ts->getGlobal("$loopTwos").toInt() > 1 && ts->getGlobal("$loopTwos").toInt() < 100);
+
+        // Scripts that nest without end, and the one division that traps.
+        for (const char* open : {"(", "-", "{", "1 ? 0 : ", "%a = ", "if (1) "})
+            for (const int count : {200, 200000}) {
+                std::string source = "$deepBefore = 1;";
+                for (int i = 0; i < count; ++i) source += open;
+                ts->execute(source);
+            }
+        ts->execute("$deepAfter = ((((3))));");
+        assert(ts->getGlobal("$deepAfter").toInt() == 3);
+        ts->execute("$modA = -2147483648 % -1; %b = -2147483648; %b %= -1; $modB = %b; $modC = mMod(-2147483648, -1); $modD = -7 % 3;");
+        assert(ts->getGlobal("$modA").toInt() == 0 && ts->getGlobal("$modB").toInt() == 0 &&
+               ts->getGlobal("$modC").toInt() == 0 && ts->getGlobal("$modD").toInt() == -1);
 
         ts->callFunction("allowConnections", {VMValue(0)});
         gLocalClientStarted = savedStarted;

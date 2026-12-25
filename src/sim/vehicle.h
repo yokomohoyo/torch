@@ -77,6 +77,7 @@ protected:
     void updateMass() override;
     virtual void updateForces() {}
     virtual uint32_t collisionMask() const;
+    bool resolveCollision(Rigid::State& ns, const std::vector<Contact>& contacts);
     void resolveContacts(Rigid::State& ns, const std::vector<Contact>& contacts, float dt);
     void queueCollisionNotification(const std::string& object, float data, bool useData);
     // The closest distance of the collision hull at `mat` to anything
@@ -115,7 +116,6 @@ protected:
 private:
     void updatePos(float dt);
     bool advanceToCollision(float time);
-    bool resolveCollision(Rigid::State& ns, const std::vector<Contact>& contacts);
     void damageQueuedObjects(float collisionVel);
     void setPosition(const Point3F& pos, const TorqueMath::Quat& rot);
     const char* netClass;

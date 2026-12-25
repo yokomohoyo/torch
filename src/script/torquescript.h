@@ -84,6 +84,12 @@ public:
     mutable std::shared_ptr<const TSCompiledBody> compiled;
 };
 
+// The script `%`: 0 for a zero divisor, and for -1, where the smallest number
+// would stop the program.
+inline int32_t scriptModulo(int32_t value, int32_t divisor) {
+    return divisor == 0 || divisor == -1 ? 0 : value % divisor;
+}
+
 class TorqueScript {
 public:
     TorqueScript();
