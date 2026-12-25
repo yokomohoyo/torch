@@ -62,6 +62,7 @@ std::shared_ptr<GuiControlBehavior> create(const std::string& className);
 void registerWorldEditorBehavior();
 
 // Shared GUI resources (dgl / GuiControlProfile helpers).
+struct ScriptObject;
 namespace GuiShared {
 // TextureHandle(name): textures/<name>.
 Texture* bitmap(const std::string& name);
@@ -91,6 +92,8 @@ void canvasPosition(const GuiControl& ctl, float& x, float& y);
 // Drawn after every control this frame (a menu's item list, which sits in a
 // dialog layer above the canvas content).
 void deferOverlay(std::function<void()> draw);
+// The control's text = its MessageVector's lines, when they have changed.
+void syncMessageText(GuiControl& ctl, const ScriptObject& vector);
 } // namespace GuiShared
 
 namespace GuiBitmapStatePolicy {
@@ -132,6 +135,8 @@ struct GuiControl {
     float minExtentX = 8, minExtentY = 8;
     std::string text;
     std::unordered_map<int, float> mlTagPositions;
+    std::shared_ptr<void> mlLayout; // the rich text as last laid out
+    uint64_t messageRevision = 0;   // of the MessageVector lines in `text`
     std::string bitmap;
     Texture terraformerPreview;
     Texture aviFrameTexture;

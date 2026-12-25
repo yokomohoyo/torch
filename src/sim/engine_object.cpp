@@ -21,6 +21,12 @@ void registerClass(const std::string& engineClass, Factory factory) {
     factories()[engineClass] = std::move(factory);
 }
 
+bool hasState(const std::string& className) {
+    for (const auto& cls : EngineClasses::chain(className))
+        if (factories().count(cls)) return true;
+    return false;
+}
+
 void attach(ScriptObject* object) {
     if (!object || object->engine) return;
     for (const auto& cls : EngineClasses::chain(object->className)) {
@@ -42,8 +48,8 @@ EngineObject* find(const std::string& handle) {
 void forEachTicking(const std::function<void(EngineObject&)>& visit) {
     if (!ScriptEngine::exists()) return;
     std::vector<int> ticking;
-    for (auto& [name, object] : ScriptEngine::instance().objects)
-        if (object && object->engine && object->engine->processesTicks()) ticking.push_back(object->id);
+    for (ScriptObject* object : ScriptEngine::instance().activeObjects)
+        if (object->engine && object->engine->processesTicks()) ticking.push_back(object->id);
     std::sort(ticking.begin(), ticking.end());
     // Callbacks can delete, rename or create objects. Resolve the original id
     // for each visit, and keep its engine state alive through the callback.
@@ -61,7 +67,11 @@ namespace SimState {
 
 namespace {
 double gSimTime = 0.0;
+uint64_t gTicksRun = 0;
+bool gInTick = false;
 }
+
+uint64_t runningTick() { return gInTick ? gTicksRun : 0; }
 
 double simTime() { return gSimTime; }
 
@@ -74,6 +84,11 @@ void advanceServer(double now) {
     static double lastTick = -1.0;
     if (lastTick < 0.0 || now < lastTick) lastTick = now;
     while (now - lastTick >= TickSeconds) {
+        struct TickGuard {
+            bool outer = gInTick;
+            TickGuard() { gInTick = true; ++gTicksRun; }
+            ~TickGuard() { gInTick = outer; }
+        } tickGuard;
         ServerTargets::tickSensorState();
         const bool caughtUp = now - lastTick < 2 * TickSeconds;
         EngineObjects::forEachTicking([caughtUp](EngineObject& object) {

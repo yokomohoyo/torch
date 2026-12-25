@@ -647,6 +647,22 @@ void handleConnectRequest(const Address& address, V12BitStream& stream) {
             rejectString = "CR_YOUAREBANNED";
         else if (globalInt("$HostGamePlayerCount") >= globalInt("$Host::MaxPlayers"))
             rejectString = "CR_SERVERFULL";
+        else {
+            // The scripts' count can be wrong, and one address must not take
+            // every place ($Host::MaxPlayersPerAddress: 0 is 8, -1 no limit).
+            int remote = 0, sameHost = 0;
+            for (const NetLink& link : gLinks) {
+                if (link.serverConnection) continue;
+                ++remote;
+                if (link.address.ip == address.ip) ++sameHost;
+            }
+            int perAddress = globalInt("$Host::MaxPlayersPerAddress");
+            if (perAddress == 0) perAddress = 8;
+            const bool thisMachine = (ntohl(address.ip) >> 24) == 127;
+            if (remote >= globalInt("$Host::MaxPlayers") ||
+                (perAddress > 0 && !thisMachine && sameHost >= perAddress))
+                rejectString = "CR_SERVERFULL";
+        }
     }
 
     // Erase the request from the pending list.

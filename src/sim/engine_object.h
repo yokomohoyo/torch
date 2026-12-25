@@ -10,10 +10,16 @@
 
 struct ScriptObject;
 struct VMValue;
+class SceneObject;
+class ShapeBase;
 
 class EngineObject {
 public:
     virtual ~EngineObject() = default;
+    // This object as a SceneObject / ShapeBase, without the cost of a cast
+    // (the container searches ask this of every object).
+    virtual SceneObject* asScene() { return nullptr; }
+    virtual ShapeBase* asShape() { return nullptr; }
     ScriptObject* script = nullptr;
     // GameBase objects run once per 32 ms server tick (gServerProcessList).
     virtual bool processesTicks() const { return false; }
@@ -29,6 +35,8 @@ using Factory = std::function<std::shared_ptr<EngineObject>()>;
 void registerClass(const std::string& engineClass, Factory factory);
 // Attach state for the object's class, if an ancestor is registered.
 void attach(ScriptObject* object);
+// Whether objects of the class get engine state.
+bool hasState(const std::string& className);
 EngineObject* find(const std::string& handle);
 
 template <class T> T* get(const std::string& handle) {

@@ -6,6 +6,7 @@
 #include "game/vehicle_jets.h"
 #include "game/flare_spikes.h"
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -1368,6 +1369,7 @@ private:
     // number mod 128), counted when the gap fills.
     std::array<bool, 128> liveRecordingAhead_{};
     size_t decompressedSize{};
+    size_t liveCapacity_{}; // allocated for a live stream
     int blockStreamOffset{};
     int blockCount_{ -1 };
     int blockCursor_{};
@@ -1433,6 +1435,8 @@ private:
     // TargetManagerNotify::targetChanged: the target's ghosts and roster
     // entry follow its new info.
     void targetChanged(int targetId);
+    void applyChangedTargets();
+    std::bitset<512> changedTargets_, freedTargets_; // by the packet being read
     void syncTargetPlayer(int targetId);
     void applyRecordedRosterCommand(const std::vector<std::string>& args);
     std::vector<int> moveTicksBefore_;

@@ -626,7 +626,7 @@ int main() {
         auto* high=providerEngine.findObject("AIObjectiveHighProbe");
         assert(queue&&high);
         assert(utilityScript->callObjectMethod(queue->name,"sortByWeight",{}));
-        assert(queue->internals["__child0"].toString()==std::to_string(providerEngine.objectId(high)));
+        assert(queue->members.at(0)==providerEngine.objectId(high));
         for (const char* name:{"AIObjectiveQueueProbe","AIObjectiveLowProbe","AIObjectiveHighProbe"})
             assert(providerEngine.deleteScriptObject(name));
     }
@@ -2089,9 +2089,8 @@ int main() {
         assert(call("messagevector::pushbackline",{VMValue(vector->name),VMValue("clear me")}).toString().empty());
         assert(call("messagevector::clear",{VMValue(vector->name)}).toString().empty());
         assert(call("messagevector::getnumlines",{VMValue(vector->name)}).toInt()==0);
-        vector->internals["__lineCount"] = VMValue(1);
-        vector->internals["__line0"] = VMValue("message line");
-        vector->internals["__lineTag0"] = VMValue(37);
+        vector->messageLines.push_back({VMValue("message line"), VMValue(37)});
+        vector->messagesChanged();
         assert(natives.at("messagevector::getlinetext")(
                    {VMValue(vector->name), VMValue(0)}).toString() == "message line");
         assert(natives.at("messagevector::getlinetag")(
@@ -2638,12 +2637,18 @@ int main() {
         assert(emailControl->contentH==0.0f);
         auto* messageVectorControl=gui.soToGui("MessageVectorControlProbe",nullptr);
         assert(messageVectorControl);
+        auto syncMessages=[&] {
+            if (!messageVectorControl->fields.count("messageVector")) return; // detached
+            GuiShared::syncMessageText(*messageVectorControl,*providerEngine.findObject("MessageVectorNativeParity"));
+        };
         assert(invoke("MessageVectorControlProbe","attach",{VMValue("MissingMessageVector")}).toInt()==0);
         assert(invoke("MessageVectorControlProbe","attach",{VMValue("MessageVectorNativeParity")}).toInt()==1);
         assert(messageVectorControl->fields["messageVector"]=="MessageVectorNativeParity");
+        syncMessages();
         assert(messageVectorControl->text=="message line");
         utilityScript->getNatives().at("messagevector::pushbackline")(
             {VMValue("MessageVectorNativeParity"),VMValue("second line"),VMValue(38)});
+        syncMessages();
         assert(messageVectorControl->text=="message line\nsecond line");
         std::string dumpLine="quoted \" and slash \\\n\t";
         dumpLine.push_back('\x01');
@@ -2659,29 +2664,38 @@ int main() {
                "\\n\\t\\x01\n");
         messageVectorDumpFile.close();
         std::remove(messageVectorDump.c_str());
+        syncMessages();
         assert(messageVectorControl->text=="message line\nsecond line\n"+dumpLine);
         assert(utilityScript->getNatives().at("messagevector::popbackline")(
             {VMValue("MessageVectorNativeParity")}).toInt()==1);
+        syncMessages();
         assert(messageVectorControl->text=="message line\nsecond line");
         assert(utilityScript->getNatives().at("messagevector::insertline")(
             {VMValue("MessageVectorNativeParity"),VMValue(1),VMValue("inserted line"),VMValue(39)}).toInt()==1);
+        syncMessages();
         assert(messageVectorControl->text=="message line\ninserted line\nsecond line");
         utilityScript->getNatives().at("messagevector::pushfrontline")(
             {VMValue("MessageVectorNativeParity"),VMValue("first line"),VMValue(37)});
+        syncMessages();
         assert(messageVectorControl->text=="first line\nmessage line\ninserted line\nsecond line");
         assert(utilityScript->getNatives().at("messagevector::deleteline")(
             {VMValue("MessageVectorNativeParity"),VMValue(2)}).toInt()==1);
+        syncMessages();
         assert(messageVectorControl->text=="first line\nmessage line\nsecond line");
         assert(utilityScript->getNatives().at("messagevector::popbackline")(
             {VMValue("MessageVectorNativeParity")}).toInt()==1);
+        syncMessages();
         assert(messageVectorControl->text=="first line\nmessage line");
         assert(utilityScript->getNatives().at("messagevector::popfrontline")(
             {VMValue("MessageVectorNativeParity")}).toInt()==1);
+        syncMessages();
         assert(messageVectorControl->text=="message line");
         utilityScript->getNatives().at("messagevector::deleteline")(
             {VMValue("MessageVectorNativeParity"),VMValue(0)});
+        syncMessages();
         assert(messageVectorControl->text.empty());
         utilityScript->getNatives().at("messagevector::clear")({VMValue("MessageVectorNativeParity")});
+        syncMessages();
         assert(messageVectorControl->text.empty());
         assert(invoke("MessageVectorControlProbe","attach",{VMValue("MissingMessageVector")}).toInt()==0);
         assert(messageVectorControl->fields["messageVector"]=="MessageVectorNativeParity");
@@ -2689,6 +2703,7 @@ int main() {
         assert(!messageVectorControl->fields.count("messageVector"));
         utilityScript->getNatives().at("messagevector::pushbackline")(
             {VMValue("MessageVectorNativeParity"),VMValue("detached line"),VMValue(40)});
+        syncMessages();
         assert(messageVectorControl->text.empty());
         utilityScript->execute("new MessageVector(HudMessageVector) {}; new GuiControl(HudChatParityProbe) {}; new ScriptObject(HudChatLineTag) {};");
         const bool madePageDown=providerEngine.findObject("chatPageDown")==nullptr;
@@ -2707,16 +2722,16 @@ int main() {
         invoke("HudChatParityProbe","addLine",{VMValue("two")});
         invoke("HudChatParityProbe","addLine",{VMValue("three")});
         auto* hudMessageVector=providerEngine.findObject("HudMessageVector");
-        assert(hudMessageVector&&hudMessageVector->internals["__lineCount"].toInt()==2&&
-               hudMessageVector->internals["__line0"].toString()=="two"&&
-               hudMessageVector->internals["__line1"].toString()=="three"&&
-               hudMessageVector->internals["__lineTag1"].toInt()==0&&
+        assert(hudMessageVector&&hudMessageVector->messageLines.size()==2&&
+               hudMessageVector->messageLines[0].text.toString()=="two"&&
+               hudMessageVector->messageLines[1].text.toString()=="three"&&
+               hudMessageVector->messageLines[1].tag.toInt()==0&&
                !providerEngine.findObject("HudChatLineTag")&&
                utilityScript->getGlobal("$LastHudTarget").toInt()==0);
         assert(hudChat->hudLines==std::vector<std::string>({"two","three"}));
         pageDown->visible=true;
         invoke("HudChatParityProbe","addLine",{VMValue("four")});
-        assert(pageDown->visible&&hudMessageVector->internals["__lineCount"].toInt()==3&&
+        assert(pageDown->visible&&hudMessageVector->messageLines.size()==3&&
                hudChat->hudLines==std::vector<std::string>({"two","three","four"}));
         utilityScript->getNatives().at("messagevector::clear")({VMValue("HudMessageVector")});
         assert(gui.removeControl("HudChatParityProbe"));
@@ -4044,8 +4059,8 @@ int main() {
         auto* treeGroup = providerEngine.findObject("TestTreeRevisionGroup");
         auto* treeChild = providerEngine.findObject("TestTreeRevisionChild");
         assert(treeGroup && treeChild);
-        assert(treeGroup->internals["__childCount"].toInt() == 1);
-        assert(treeGroup->internals["__child0"].toString() == std::to_string(treeChild->id));
+        assert(treeGroup->members.size() == 1);
+        assert(treeGroup->members[0] == treeChild->id);
         const uint64_t beforeDeletion = providerEngine.objectTreeRevision;
         assert(providerEngine.deleteScriptObject("TestTreeRevisionGroup"));
         assert(providerEngine.objectTreeRevision > beforeDeletion);
@@ -4976,6 +4991,27 @@ int main() {
     script.ts()->execute("new SimGroup(LifecycleGroup) { new Lifecycle(LifecycleChild); };"
                          "new Listener(LifecycleListener);");
     assert(script.ts()->getGlobal("$lifecycleAdd").toInt() == 1);
+    // An object that deletes itself while it is added is gone, not returned.
+    script.ts()->execute(
+        "function SelfDeleter::onAdd(%this) { $selfDeleterAdds++; %this.delete(); }"
+        "$selfDeleter = new SelfDeleter(SelfDeleterProbe);");
+    assert(script.ts()->getGlobal("$selfDeleterAdds").toInt() == 1);
+    assert(script.ts()->getGlobal("$selfDeleter").toInt() == 0 && !script.findObject("SelfDeleterProbe"));
+    // A function replaced after it has run: the kept compiled form goes too.
+    script.ts()->execute("function replacedProbe(%n) { return %n + 1; } $replaced = replacedProbe(1);"
+                         "$replaced = $replaced SPC replacedProbe(2);");
+    script.ts()->execute("function replacedProbe(%n) { return %n + 10; } $replaced = $replaced SPC replacedProbe(1);");
+    assert(script.ts()->getGlobal("$replaced").toString() == "2 3 11");
+    {
+        // Deleting a large group takes time in proportion to it.
+        script.ts()->execute("new SimGroup(LargeGroupProbe);"
+                             "for (%i = 0; %i < 6000; %i++) LargeGroupProbe.add(new ScriptObject());");
+        const size_t before = script.objects.size();
+        const auto start = std::chrono::steady_clock::now();
+        script.ts()->execute("LargeGroupProbe.delete();");
+        assert(script.objects.size() + 6001 == before);
+        assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(1));
+    }
     auto* lifecycleChild = script.findObject("LifecycleChild");
     auto* lifecycleListener = script.findObject("LifecycleListener");
     assert(lifecycleChild && lifecycleListener);
@@ -5327,6 +5363,7 @@ int main() {
     missionGroup->className = "SimGroup";
     missionGroup->name = "MissionGroup";
     script.addObject(missionGroup);
+    script.declaredChildren[script.objectId(missionGroup)].push_back(script.objectId(testObject));
     assert(natives.at("getfieldvalue")({VMValue("TestScriptObject"), VMValue("dynamicValue")}).toString() == "initial");
     assert(natives.at("getfieldvalue")({VMValue("TestScriptObject"), VMValue("DYNAMICVALUE")}).toString() == "initial");
     assert(natives.at("getdatafield")({VMValue("TestScriptObject"), VMValue("mass")}).toFloat() == 42.5f);
@@ -5683,7 +5720,7 @@ int main() {
         assert(script.ts()->getGlobal("$LinkDone").toString() == "7");
         ScriptObject* group = ScriptEngine::instance().findObject("DataBlockGroup");
         assert(group);
-        const size_t total = (size_t)group->internals["__childCount"].toInt();
+        const size_t total = group->members.size();
         const auto& blocks = parser.getInitialBlock().dataBlocks;
         assert(total >= 22 && blocks.size() == total);
         // Ids go out as id - DataBlockObjectIdFirst.
@@ -6336,7 +6373,7 @@ int main() {
         assert(script.ts()->getGlobal("$receivedTargetPos").toString() == "7.000000 8.000000 9.000000");
         auto* dataBlockGroup = ScriptEngine::instance().findObject("DataBlockGroup");
         assert(dataBlockGroup);
-        const size_t dataBlockCount = (size_t)dataBlockGroup->internals["__childCount"].toInt();
+        const size_t dataBlockCount = dataBlockGroup->members.size();
         assert(dataBlockCount > 0);
         const size_t dataBlockEventsBefore = crcServer->orderedEventCount();
         script.ts()->execute("MissionCRCServer.transmitDataBlocks(77);");
@@ -7910,13 +7947,12 @@ int main() {
     {
         auto* clientGroup=ScriptEngine::instance().findObject("ClientGroup");
         assert(clientGroup);
-        const int originalChildren=clientGroup->internals["__childCount"].toInt();
+        const auto originalChildren=clientGroup->members;
         utilityScript->execute("new GameConnection(LightningWarningConnection) {};"
                                "new Lightning(LightningWarningProbe) {};");
         auto* connection=EngineObjects::get<GameConnection>("LightningWarningConnection");
         assert(connection);
-        clientGroup->internals["__child"+std::to_string(originalChildren)]=VMValue("LightningWarningConnection");
-        clientGroup->internals["__childCount"]=VMValue(originalChildren+1);
+        clientGroup->members.push_back(connection->script->id);
         const size_t queuedBefore=connection->orderedEventCount();
         assert(utilityScript->getNatives().at("lightning::warningflashes")(
             {VMValue("LightningWarningProbe")}).toString().empty());
@@ -7925,8 +7961,7 @@ int main() {
         assert(utilityScript->getNatives().at("lightning::strikerandompoint")(
             {VMValue("LightningWarningProbe")}).toString().empty());
         assert(connection->orderedEventCount()==queuedBefore+2);
-        clientGroup->internals.erase("__child"+std::to_string(originalChildren));
-        clientGroup->internals["__childCount"]=VMValue(originalChildren);
+        clientGroup->members=originalChildren;
         assert(ScriptEngine::instance().deleteScriptObject("LightningWarningProbe"));
         assert(ScriptEngine::instance().deleteScriptObject("LightningWarningConnection"));
     }

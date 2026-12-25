@@ -119,8 +119,12 @@ void LightningObject::strikeRandomPoint() {
         // A player nobody controls (warmup) is spared.
         auto* player = dynamic_cast<PlayerObject*>(highestObj->engine.get());
         if (!player || !player->controllingClient.empty()) {
-            applyDamage(objectCenter, {0.0f, 0.0f, 1.0f}, highestObj);
+            // The damage script can delete what was struck, or the lightning.
+            const std::string self = ScriptEngine::instance().objectKey(script);
             target = ScriptEngine::instance().objectKey(highestObj);
+            applyDamage(objectCenter, {0.0f, 0.0f, 1.0f}, highestObj);
+            if (EngineObjects::find(self) != this) return;
+            if (!EngineObjects::find(target)) target.clear();
         }
     }
     postStrikeEvents(strikePoint.x, strikePoint.y, target);
@@ -142,9 +146,8 @@ void LightningObject::postStrikeEvents(float x, float y, const std::string& targ
     ScriptObject* group = engine.findObject("ClientGroup");
     if (!group) return;
     const std::string self = engine.objectKey(script);
-    const int count = group->internals["__childCount"].toInt();
-    for (int i = 0; i < count; ++i) {
-        auto* connection = EngineObjects::get<GameConnection>(group->internals["__child" + std::to_string(i)].toString());
+    for (int member : group->members) {
+        auto* connection = EngineObjects::get<GameConnection>(std::to_string(member));
         if (!connection) continue;
         auto event = std::make_shared<NetEventOut>();
         event->classIndex = LightningStrikeEventClass;

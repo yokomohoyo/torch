@@ -1,6 +1,8 @@
 #include "game/mission_parser.h"
 
 #include <cassert>
+#include <chrono>
+#include <string>
 #include <cmath>
 
 int main() {
@@ -314,5 +316,15 @@ int main() {
     )");
     assert(findObject(interiorPreview, "TerrainBlock") == nullptr);
     assert(findObject(interiorPreview, "InteriorInstance") != nullptr);
+
+    // Many objects outside any group, with and without a datablock among
+    // them: time in proportion to the file.
+    std::string many;
+    for (int i = 0; i < 9000; ++i) many += "new Marker(M) { a = 1; };\n";
+    const auto start = std::chrono::steady_clock::now();
+    assert(parseMisFile(many).size() == 9000);
+    assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    const auto mixed = parseMisFile("new Marker(A) { }; datablock ItemData(B) { }; new Marker(C) { };");
+    assert(mixed.size() == 3);
     return 0;
 }

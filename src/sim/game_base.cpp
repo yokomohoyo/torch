@@ -59,6 +59,7 @@ bool GameBase::setDataBlock(ScriptObject* data) {
     for (const auto& [name, value] : script->fields)
         if (strcasecmp(name.c_str(), "dataBlock") == 0) field = name;
     script->fields[field] = VMValue(data->name.empty() ? std::to_string(engine.objectId(data)) : data->name);
+    ++engine.shapeRevision;
     if (!onNewDataBlock()) return false;
     // scriptOnNewDataBlock, by the leaf class once everything is loaded.
     callDataBlock("onNewDataBlock");

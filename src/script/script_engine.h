@@ -5,6 +5,7 @@
 #include "core/console.h"
 #include "core/math.h"
 #include <unordered_map>
+#include <deque>
 #include <vector>
 #include <string>
 #include <stack>
@@ -177,6 +178,20 @@ struct ScriptObject {
     FieldMap fields;
     std::unordered_map<std::string, VMValue> internals;
     std::vector<std::string> deleteNotifyListeners;
+    // Ids of the objects this one listens to (the other end of the above).
+    std::vector<int> deleteNotifyTargets;
+    // SimSet members' object ids, in order.
+    std::vector<int> members;
+    // MessageVector lines (chat log), and a number that changes with them.
+    struct MessageLine { VMValue text, tag; };
+    std::deque<MessageLine> messageLines;
+    uint64_t messageRevision = 0;
+    void messagesChanged() {
+        static uint64_t revision = 0;
+        messageRevision = ++revision;
+    }
+    // Place in ScriptEngine::activeObjects, or -1.
+    int activeIndex = -1;
     // Engine-class state (src/sim), when the class is an engine class.
     std::shared_ptr<EngineObject> engine;
 };
@@ -429,6 +444,20 @@ public:
     std::unordered_map<std::string, ScriptObject*> objects;
     std::unordered_map<int, ScriptObject*> objectsById;
     uint64_t objectTreeRevision = 0;
+    // The registered objects that can have engine state: all but groups,
+    // plain script objects, GUI controls and datablocks. In no fixed order;
+    // only for loops that neither run script nor add or delete objects.
+    std::vector<ScriptObject*> activeObjects;
+    // Goes up when a field that sets an object's shape or type may have changed.
+    uint64_t shapeRevision = 1;
+    // Objects declared inside one that is not a set: the declaring object's id
+    // to theirs. An entry can be out of date; check the "parent" link.
+    std::unordered_map<int, std::vector<int>> declaredChildren;
+    std::vector<ScriptObject*> objectsDeclaredIn(ScriptObject* object);
+    ScriptObject* objectById(int id) const {
+        const auto it = objectsById.find(id);
+        return it == objectsById.end() ? nullptr : it->second;
+    }
     // SimObject::registerObject: into the registry under its id, its name
     // (if any) into the name dictionary.
     void addObject(ScriptObject* object);

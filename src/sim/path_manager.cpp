@@ -50,9 +50,8 @@ void transmitPath(uint32_t id) {
     auto& engine = ScriptEngine::instance();
     ScriptObject* group = engine.findObject("ClientGroup");
     if (!group) return;
-    const int count = group->internals["__childCount"].toInt();
-    for (int i = 0; i < count; ++i) {
-        auto* connection = EngineObjects::get<GameConnection>(group->internals["__child" + std::to_string(i)].toString());
+    for (int member : group->members) {
+        auto* connection = EngineObjects::get<GameConnection>(std::to_string(member));
         if (connection && connection->missionPathsSent) postPathEvent(*connection, false, id);
     }
 }
@@ -72,12 +71,9 @@ void finishPath(ScriptObject* path) {
     } else {
         id = (uint32_t)index->second.toInt();
     }
-    const int count = path->internals["__childCount"].toInt();
-    std::vector<std::pair<ScriptObject*, VMValue>> members;
-    for (int i = 0; i < count; ++i) {
-        const VMValue key = path->internals["__child" + std::to_string(i)];
-        members.emplace_back(engine.findObject(key.toString().c_str()), key);
-    }
+    const int count = (int)path->members.size();
+    std::vector<std::pair<ScriptObject*, int>> members;
+    for (int member : path->members) members.emplace_back(engine.objectById(member), member);
     auto isMarker = [](const ScriptObject* o) { return o && EngineClasses::isA(o->className, "Marker"); };
     std::stable_sort(members.begin(), members.end(), [&](const auto& a, const auto& b) {
         const bool ma = isMarker(a.first), mb = isMarker(b.first);
@@ -87,7 +83,7 @@ void finishPath(ScriptObject* path) {
     });
     PathEntry entry;
     for (int i = 0; i < count; ++i) {
-        path->internals["__child" + std::to_string(i)] = members[i].second;
+        path->members[i] = members[i].second;
         ScriptObject* marker = members[i].first;
         if (!isMarker(marker)) continue;
         const auto p = Fields::point(marker, "position", {0, 0, 0});
@@ -125,9 +121,8 @@ void registerPathNatives(TorqueScript& ts) {
         std::vector<ScriptObject*> groups{missionGroup};
         for (size_t i = 0; i < groups.size(); ++i) {
             ScriptObject* group = groups[i];
-            const int count = group->internals["__childCount"].toInt();
-            for (int c = 0; c < count; ++c) {
-                ScriptObject* child = engine.findObject(group->internals["__child" + std::to_string(c)].toString().c_str());
+            for (int member : group->members) {
+                ScriptObject* child = engine.objectById(member);
                 if (child && engine.isSimGroup(child)) groups.push_back(child);
             }
         }

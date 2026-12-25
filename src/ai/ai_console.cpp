@@ -44,8 +44,9 @@ std::string addEngineObject(const std::string& className, std::shared_ptr<Engine
     object->engine = std::move(engine);
     object->engine->script = object;
     se.addObject(object);
-    se.objectAdded(object);
-    return se.objectKey(object);
+    const std::string key = se.objectKey(object);
+    se.objectAdded(object); // its onAdd may delete it
+    return key;
 }
 
 template <class Step, class... A>
@@ -68,22 +69,28 @@ void registerAINatives(TorqueScript& ts) {
         auto& engine = ScriptEngine::instance();
         ScriptObject* queue = args.empty() ? nullptr : engine.findObject(args[0].toString().c_str());
         if (!queue) return VMValue("");
-        const int count = queue->internals["__childCount"].toInt();
-        std::vector<std::pair<int32_t, VMValue>> members;
-        for (int i = 0; i < count; ++i) {
-            const VMValue key = queue->internals["__child" + std::to_string(i)];
-            ScriptObject* objective = engine.findObject(key.toString().c_str());
-            members.emplace_back(objective ? Fields::s32(objective, "weightLevel1", 0) : 0, key);
+        std::vector<std::pair<int32_t, int>> members;
+        for (int id : queue->members) {
+            ScriptObject* objective = engine.objectById(id);
+            members.emplace_back(objective ? Fields::s32(objective, "weightLevel1", 0) : 0, id);
         }
         std::stable_sort(members.begin(), members.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
-        for (int i = 0; i < count; ++i) queue->internals["__child" + std::to_string(i)] = members[i].second;
+        for (size_t i = 0; i < members.size(); ++i) queue->members[i] = members[i].second;
         return VMValue("");
     });
 
     ts.registerNative("aiConnect", [](const Args& args) -> VMValue {
         if (args.empty()) return VMValue(0);
         auto& se = ScriptEngine::instance();
+        // The navigation graph has room for this many bots' paths.
+        const auto bots = std::count_if(se.activeObjects.begin(), se.activeObjects.end(), [](const ScriptObject* o) {
+            return dynamic_cast<AIConnection*>(o->engine.get()) != nullptr;
+        });
+        if (bots >= AbsMaxBotCount) {
+            Console::instance().printf(LogLevel::Error, "aiConnect: no room for more than %d bots", (int)AbsMaxBotCount);
+            return VMValue(0);
+        }
         se.ensureEngineGroups();
         ScriptObject* object = se.createEngineObject("AIConnection", "");
         if (!object) return VMValue(0);
@@ -98,11 +105,12 @@ void registerAINatives(TorqueScript& ts) {
         if (args.size() >= 5) voice = args[4].toString();
         if (args.size() >= 6) voicePitch = args[5].toString();
         auto* ts = se.ts();
+        const int botId = se.objectId(object); // the callback may delete the bot
         if (ts)
-            ts->callObjectMethod(se.objectKey(object), "onAIConnect",
+            ts->callObjectMethod(std::to_string(botId), "onAIConnect",
                                  {VMValue(args[0].toString()), VMValue(team), VMValue(skill), VMValue(offense),
                                   VMValue(voice), VMValue(voicePitch)});
-        return VMValue(se.objectId(object));
+        return VMValue(botId);
     });
     ts.registerNative("AIGetPathDistance", [](const Args& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);

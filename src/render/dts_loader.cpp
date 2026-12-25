@@ -278,6 +278,10 @@ static void readDTSSequenceHeader(DTSPlainReader& r, int ver, bool readNameIndex
     if (ver < 17) r.skipIntSet(); // nodeTransformStatic (obsolete)
 }
 
+// A sequence names its nodes and its keyframe count separately, so a small
+// file can ask for billions of keyframes. Stock shapes use a few thousand.
+static constexpr int64_t kMaxShapeKeyframes = 1000000;
+
 struct DTSKeyPools {
     const std::vector<QuatF>* rotations;
     const std::vector<Point3F>* translations;
@@ -293,7 +297,7 @@ struct DTSKeyPools {
 // the source shape) to this shape's node, or -1 to drop it.
 template <typename NodeFor>
 static void buildDTSNodeAnimation(DTSShape::Animation& anim, const DTSSequenceHeader& seq,
-                                  const DTSKeyPools& pools, NodeFor nodeFor) {
+                                  const DTSKeyPools& pools, int64_t& keyframesLeft, NodeFor nodeFor) {
     const int32_t numKFrames = seq.numKeyframes;
     const float dur = seq.duration;
     anim.duration = dur;
@@ -311,6 +315,10 @@ static void buildDTSNodeAnimation(DTSShape::Animation& anim, const DTSSequenceHe
     anim.looping = (seq.flags & 0x10) != 0;
     anim.blend = (seq.flags & 0x8) != 0;
     if (numKFrames <= 0) return;
+    const int64_t wanted = (int64_t)numKFrames * (int64_t)(seq.rotationMatters.size() +
+        seq.translationMatters.size() + seq.scaleMatters.size());
+    if (wanted > keyframesLeft) return;
+    keyframesLeft -= wanted;
 
     auto frameTime = [&](int k) {
         return dtsKeyframeTime(k,numKFrames,dur);
@@ -389,7 +397,7 @@ struct DTSObjectState { float vis; int32_t frameIndex; int32_t matFrameIndex; };
 
 // Expands a sequence's object vis/frame/material-frame keyframes.
 static void buildDTSObjectAnimation(DTSShape::Animation& anim, const DTSSequenceHeader& seq,
-                                    const std::vector<DTSObjectState>& objStates) {
+                                    const std::vector<DTSObjectState>& objStates, int64_t& keyframesLeft) {
     const int32_t numKFrames = seq.numKeyframes;
     const float dur = seq.duration;
     const int32_t baseObjState = seq.baseObjectState;
@@ -400,29 +408,20 @@ static void buildDTSObjectAnimation(DTSShape::Animation& anim, const DTSSequence
     if (numKFrames > 0 && (!visMatters.empty() || !frameMatters.empty() || !matFrameMatters.empty())) {
         // Torque packs object states using the union of all object-state
         // memberships, rather than a separate index per membership set.
-        std::vector<int32_t> objectMatters;
-        auto addObjectMatters = [&](const std::vector<int32_t>& matters) {
-            for (int32_t object : matters) {
-                if (std::find(objectMatters.begin(), objectMatters.end(), object) == objectMatters.end())
-                    objectMatters.push_back(object);
-            }
-        };
-        addObjectMatters(visMatters);
-        addObjectMatters(frameMatters);
-        addObjectMatters(matFrameMatters);
+        std::vector<int32_t> objectMatters = visMatters;
+        objectMatters.insert(objectMatters.end(), frameMatters.begin(), frameMatters.end());
+        objectMatters.insert(objectMatters.end(), matFrameMatters.begin(), matFrameMatters.end());
         std::sort(objectMatters.begin(), objectMatters.end());
-        auto objectStateNumber = [&](int32_t object) -> int32_t {
-            auto it = std::find(objectMatters.begin(), objectMatters.end(), object);
-            return it == objectMatters.end() ? -1 : (int32_t)(it - objectMatters.begin());
-        };
+        objectMatters.erase(std::unique(objectMatters.begin(), objectMatters.end()), objectMatters.end());
+        const int64_t wanted = (int64_t)numKFrames * (int64_t)objectMatters.size();
+        if (wanted > keyframesLeft) return;
+        keyframesLeft -= wanted;
         // Object state rows are indexed by the sorted union of every
         // membership set. This also preserves material-only animations.
         for (int j = 0; j < (int)objectMatters.size(); j++) {
             int32_t objIdx = objectMatters[j];
-            int32_t stateObject = objectStateNumber(objIdx);
-            if (stateObject < 0) continue;
             for (int k = 0; k < numKFrames; k++) {
-                int32_t stateIdx = baseObjState + stateObject * numKFrames + k;
+                int32_t stateIdx = baseObjState + j * numKFrames + k;
                 if (stateIdx < 0 || stateIdx >= (int)objStates.size()) continue;
                 DTSShape::ObjectKeyframe okf;
                 okf.objectIndex = objIdx;
@@ -596,6 +595,7 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
         const std::vector<float> noUniformScales;
         const std::vector<Point3F> noAlignedScales;
         const DTSKeyPools pools{&defRot, &defTrans, &noUniformScales, &noAlignedScales};
+        int64_t keyframesLeft = kMaxShapeKeyframes;
         for (int s = 0; s < numSeqs; s++) {
             DTSSequenceHeader seq;
             if (ver < 17) {
@@ -610,8 +610,8 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
             }
             readDTSSequenceHeader(reader, ver, true, seq);
             DTSShape::Animation anim;
-            buildDTSNodeAnimation(anim, seq, pools, [](int32_t node) { return node; });
-            buildDTSObjectAnimation(anim, seq, objStates);
+            buildDTSNodeAnimation(anim, seq, pools, keyframesLeft, [](int32_t node) { return node; });
+            buildDTSObjectAnimation(anim, seq, objStates, keyframesLeft);
             oldAnimations.emplace_back(seq.nameIndex, std::move(anim));
         }
         pos = size - remaining;
@@ -1603,6 +1603,7 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
     DTSPlainReader seqReader(post, postRem);
     const DTSKeyPools pools{&nodeRotations, &nodeTranslations, &nodeUScales, &nodeAScales,
                             &groundTranslations, &groundRotations};
+    int64_t keyframesLeft = kMaxShapeKeyframes;
 
     int32_t numSeqs = capCount(prS32());
     for (int s = 0; s < numSeqs; s++) {
@@ -1612,9 +1613,9 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
         DTSShape::Animation anim;
         anim.name = (seq.nameIndex >= 0 && seq.nameIndex < (int)names.size())
             ? names[seq.nameIndex] : "seq" + std::to_string(s);
-        buildDTSNodeAnimation(anim, seq, pools, [](int32_t node) { return node; });
+        buildDTSNodeAnimation(anim, seq, pools, keyframesLeft, [](int32_t node) { return node; });
 
-        buildDTSObjectAnimation(anim, seq, objStates);
+        buildDTSObjectAnimation(anim, seq, objStates, keyframesLeft);
         for (int32_t t = 0; t < seq.numTriggers; ++t) {
             const int32_t index = seq.firstTrigger + t;
             if (index >= 0 && index < (int32_t)shapeTriggers.size()) anim.triggers.push_back(shapeTriggers[index]);
@@ -2142,6 +2143,7 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
 
     const DTSKeyPools pools{&rotations, &translations, &uniformScales, &alignedScales,
                             &groundTranslations, &groundRotations};
+    int64_t keyframesLeft = kMaxShapeKeyframes;
     const int32_t numSequences = capCount(r.s32());
     const size_t first = out.size();
     std::vector<std::pair<int32_t, int32_t>> triggerRanges;
@@ -2151,7 +2153,7 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
         DTSSequenceHeader seq;
         readDTSSequenceHeader(r, ver, false, seq);
         if (remaining == 0 && i + 1 < numSequences) break;
-        buildDTSNodeAnimation(anim, seq, pools, [&](int32_t node) {
+        buildDTSNodeAnimation(anim, seq, pools, keyframesLeft, [&](int32_t node) {
             return node >= 0 && node < (int32_t)nodeMap.size() ? nodeMap[node] : -1;
         });
         out.push_back(std::move(anim));

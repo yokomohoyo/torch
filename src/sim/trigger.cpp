@@ -174,8 +174,10 @@ void TriggerObject::processTick() {
 
 void triggersPotentialEnter(const std::string& object, const float lo[3], const float hi[3]) {
     std::vector<int> triggers;
-    for (auto& [name, o] : ScriptEngine::instance().objects)
-        if (o && dynamic_cast<TriggerObject*>(o->engine.get())) triggers.push_back(o->id);
+    for (ScriptObject* o : ScriptEngine::instance().activeObjects)
+        if (o->engine && !o->engine->asShape() && dynamic_cast<TriggerObject*>(o->engine.get()))
+            triggers.push_back(o->id);
+    std::sort(triggers.begin(), triggers.end());
     for (int id : triggers) {
         // Enter callbacks can delete the subject, this trigger, or a later
         // candidate. Resolve each id anew and retain state during the callback.
@@ -226,12 +228,8 @@ void registerTriggerNatives(TorqueScript& ts) {
         auto parent = t->internals.find("__parent");
         ScriptObject* g = parent == t->internals.end() ? nullptr : ScriptEngine::instance().findObject(parent->second.toString().c_str());
         if (!g) return;
-        auto countIt = g->internals.find("__childCount");
-        const int count = countIt == g->internals.end() ? 0 : countIt->second.toInt();
-        for (int i = 0; i < count; ++i) {
-            auto child = g->internals.find("__child" + std::to_string(i));
-            if (child != g->internals.end()) each(child->second.toString());
-        }
+        const std::vector<int> members = g->members; // the callback may change the group
+        for (int member : members) each(std::to_string(member));
     };
     ts.registerNative("TriggerData::onEnterTrigger", [group](const Args& args) -> VMValue {
         if (args.size() < 2) return VMValue("");

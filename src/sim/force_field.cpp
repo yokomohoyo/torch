@@ -89,8 +89,8 @@ namespace ForceFields {
 
 void gather(const GameBase* mover, const Point3F& min, const Point3F& max,
             std::vector<PlayerPrediction::Triangle>& out, std::vector<const ScriptObject*>* owners) {
-    for (auto& [name, object] : ScriptEngine::instance().objects) {
-        auto* field = object ? dynamic_cast<ForceFieldBareObject*>(object->engine.get()) : nullptr;
+    for (ScriptObject* object : ScriptEngine::instance().activeObjects) {
+        auto* field = dynamic_cast<ForceFieldBareObject*>(object->engine.get());
         if (!field) continue;
         if (mover ? field->isPermiableTo(*mover) : field->isOpen()) continue;
         Point3F lo, hi;

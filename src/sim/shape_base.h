@@ -84,6 +84,7 @@ struct ShapeBaseImageData {
 
 class ShapeBase : public GameBase {
 public:
+    ShapeBase* asShape() override { return this; }
     enum DamageState { Enabled, Disabled, Destroyed };
     enum Constants { MaxMountedImages = 8, MaxSoundThreads = 4, MaxTriggerKeys = 6 };
     enum ShapeBaseMasks : uint32_t {
@@ -319,6 +320,10 @@ protected:
 void registerShapeBaseNatives(class TorqueScript& ts);
 // The datablock's shapeFile, and a shape's TSShape::bounds (shape space).
 std::string shapeFileOf(const ShapeBase& shape);
+// The decoded shapes/<shapeFile>, or null. The last few are kept, so what one
+// use of a shape learns costs the next one no second decode.
+struct DTSLoadResult;
+std::shared_ptr<const DTSLoadResult> decodedShape(const std::string& shapeFile);
 bool shapeFileBounds(const std::string& shapeFile, float lo[3], float hi[3]);
 // One DTS collision detail. `vertices` are bind-pose points in Torch's shape
 // frame; rawVertices preserve source points for node-pose animation.

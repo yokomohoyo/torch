@@ -144,6 +144,7 @@ struct SoundBuffer {
     uint32_t buffer{};
     bool loaded = false;
     uint32_t durationMs = 0;
+    bool transient = false; // made for one source and freed with it
     bool load(const uint8_t* data, size_t size);
     bool loadPcm16(const int16_t* samples, size_t count, int sampleRate = 8000);
     bool loadWav(const uint8_t* data, size_t size);

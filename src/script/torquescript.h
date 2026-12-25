@@ -50,6 +50,27 @@ private:
     std::deque<std::unordered_map<std::string, VMValue>> scopes;
 };
 
+// A token list; a copy shares the tokens until one side changes them.
+class TSTokens {
+public:
+    size_t size() const { return list ? list->size() : 0; }
+    const TSToken& operator[](size_t i) const { return (*list)[i]; }
+    void clear() { list.reset(); }
+    void push_back(TSToken token) {
+        if (!list) list = std::make_shared<std::vector<TSToken>>();
+        else if (list.use_count() > 1) list = std::make_shared<std::vector<TSToken>>(*list);
+        list->push_back(std::move(token));
+    }
+private:
+    std::shared_ptr<std::vector<TSToken>> list;
+};
+
+// A function body with its tokens, which point into `source`.
+struct TSCompiledBody {
+    std::string source;
+    TSTokens tokens;
+};
+
 struct DSOFunction;
 class TSFunc {
 public:
@@ -59,6 +80,8 @@ public:
     int line = 1;          // file line of the body's opening brace
     bool isDSO = false;
     DSOFunction* dsoFunc = nullptr;
+    // Made on the first call, so later calls need not read the text again.
+    mutable std::shared_ptr<const TSCompiledBody> compiled;
 };
 
 class TorqueScript {

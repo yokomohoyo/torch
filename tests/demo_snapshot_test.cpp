@@ -214,6 +214,40 @@ int main(int argc, char** argv) {
         weaponOrder.handleHudRemoteCommand("setWeaponsHudItem",
             {"setWeaponsHudItem", "3", "0", "0", "2"});
         CHECK(weaponOrder.getWeaponsHud().slotOrder == std::vector<int>({0, 2}));
+        // A server can name any slot; only the HUD's own 64 exist.
+        for (const char* slot : {"-1", "64", "100000"}) {
+            weaponOrder.handleHudRemoteCommand("setWeaponsHudItem", {"setWeaponsHudItem", slot, "1", "1"});
+            weaponOrder.handleHudRemoteCommand("setWeaponsHudBitmap", {"setWeaponsHudBitmap", slot, "a", "b"});
+            weaponOrder.handleHudRemoteCommand("setInventoryHudItem", {"setInventoryHudItem", slot, "1", "1"});
+        }
+        CHECK(weaponOrder.getWeaponsHud().slotOrder == std::vector<int>({0, 2}));
+        CHECK(weaponOrder.getWeaponsHud().bitmaps.size() == 3);
+        CHECK(weaponOrder.getInventoryHud().slots.empty());
+    }
+
+    {
+        // A live stream drops what has been read and still hands out every
+        // block in order.
+        DemoParser live;
+        live.beginLiveStream();
+        std::vector<uint8_t> data(1000);
+        int read = 0;
+        bool inOrder = true;
+        auto take = [&] {
+            std::unique_ptr<DemoBlock> block(live.nextBlock());
+            if (!block) return false;
+            inOrder = inOrder && block->index == read && block->size == 1000 &&
+                block->data[0] == (uint8_t)read && block->data[1] == (uint8_t)(read >> 8);
+            ++read;
+            return true;
+        };
+        for (int i = 0; i < 3000; ++i) {
+            data[0] = (uint8_t)i, data[1] = (uint8_t)(i >> 8);
+            live.appendLiveBlock(T2Demo::BlockTypePacket, data.data(), data.size());
+            if (i % 3 == 0) { take(); take(); take(); } // now and then two behind
+        }
+        while (take()) {}
+        CHECK(inOrder && read == 3000 && live.getBlockCount() == 3000);
     }
 
     {

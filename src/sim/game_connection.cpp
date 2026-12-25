@@ -367,8 +367,7 @@ static std::vector<std::string> dataBlockGroupMembers() {
     std::vector<std::string> members;
     ScriptObject* group = ScriptEngine::instance().findObject("DataBlockGroup");
     if (!group) return members;
-    const int count = group->internals["__childCount"].toInt();
-    for (int i = 0; i < count; ++i) members.push_back(group->internals["__child" + std::to_string(i)].toString());
+    for (int id : group->members) members.push_back(std::to_string(id));
     return members;
 }
 
@@ -1397,11 +1396,11 @@ void serverNetProcess(double now) {
     if (!ScriptEngine::exists()) return;
     ScriptObject* group = ScriptEngine::instance().findObject("ClientGroup");
     if (!group) return;
-    const int count = group->internals["__childCount"].toInt();
+    const std::vector<int> clients = group->members; // sending can end a connection
     gScene.build();
     gSceneShared = true;
-    for (int i = 0; i < count; ++i) {
-        const std::string key = group->internals["__child" + std::to_string(i)].toString();
+    for (int client : clients) {
+        const std::string key = std::to_string(client);
         if (auto* connection = EngineObjects::get<GameConnection>(key)) {
             connection->checkPacketSend(now);
             // A tick without a packet must not drop the bits set on it.

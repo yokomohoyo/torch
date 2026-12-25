@@ -422,16 +422,11 @@ void DevPanel::buildTree() {
     std::vector<std::string> allNames;
     for (auto& kv : scr.objects)
         if (kv.second && !kv.second->name.empty()) allNames.push_back(kv.first);
-    // SimGroup membership is stored as __childN object ids.
+    // SimGroup membership is stored as object ids.
     for (auto& kv : scr.objects) {
         if (!kv.second || kv.second->className != "SimGroup") continue;
-        auto countIt = kv.second->internals.find("__childCount");
-        if (countIt == kv.second->internals.end()) continue;
-        const int childCount = std::max(0, countIt->second.toInt());
-        for (int i = 0; i < childCount; ++i) {
-            auto childIt = kv.second->internals.find("__child" + std::to_string(i));
-            if (childIt == kv.second->internals.end()) continue;
-            const std::string childKey = childIt->second.toString();
+        for (int memberId : kv.second->members) {
+            const std::string childKey = std::to_string(memberId);
             if (!scr.objects.count(childKey)) continue;
             auto& children = treeChildren[kv.first];
             if (std::find(children.begin(), children.end(), childKey) == children.end()) children.push_back(childKey);

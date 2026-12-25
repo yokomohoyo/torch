@@ -136,6 +136,22 @@ std::string headerValue(const std::string& head, const std::string& name) {
     return v;
 }
 
+// Whether a request names this computer itself: "localhost" or an address, not
+// a site's name. A web site can point its own name at 127.0.0.1, and its pages
+// then count as "same origin" with this server.
+bool namesThisHost(std::string host) {
+    if (host.empty()) return true; // no browser sends that
+    if (host.front() == '[') return host.find(']') != std::string::npos;
+    if (const size_t colon = host.rfind(':'); colon != std::string::npos) host.resize(colon);
+    host = lowerCopy(host);
+    if (host == "localhost" || host.ends_with(".localhost")) return true;
+    return !host.empty() && host.find_first_not_of("0123456789.") == std::string::npos;
+}
+
+constexpr size_t kMaxReadPerPass = 64 * 1024;             // from one connection
+constexpr auto kRequestTimeout = std::chrono::seconds(15); // for a whole request to arrive
+constexpr auto kStallTimeout = std::chrono::seconds(30);   // of a reader that takes nothing
+
 constexpr size_t kMaxWsMessage = 1u << 20;   // messages from the page are input events: small
 
 struct Conn {
@@ -152,6 +168,8 @@ struct Conn {
     bool wsMessageBinary = false;
     bool closeAfterWrite = false;
     std::chrono::steady_clock::time_point lastWrite = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point opened = lastWrite;
+    std::chrono::steady_clock::time_point progress = lastWrite; // output was empty or moved
 };
 
 } // namespace
@@ -279,6 +297,8 @@ struct Host::Impl {
         } catch (const std::exception&) {
         }
         mutex.lock();
+        // Nobody could be served meanwhile: their clocks start again.
+        for (Conn& other : conns) other.opened = other.progress = std::chrono::steady_clock::now();
         if (!ok) return notFound(c);
         respond(c, 200, "OK", mime, body, false);
     }
@@ -290,6 +310,10 @@ struct Host::Impl {
         std::string method, target, version;
         line >> method >> target >> version;
         Conn* c = &conns[idx];
+        if (options.loopbackOnly && !namesThisHost(headerValue(c->in, "Host"))) {
+            respond(*c, 403, "Forbidden", "text/plain", "open this page as http://127.0.0.1 or http://localhost");
+            return;
+        }
         {
             // WebSocket upgrade of the play endpoint.
             std::string upath = target.substr(0, target.find('?'));
@@ -431,8 +455,8 @@ struct Host::Impl {
                 flushPendingLocked();
                 fds.push_back({listenFd, POLLIN, 0});
                 fds.push_back({wakeRead, POLLIN, 0});
-                for (Conn& c : conns)
-                    fds.push_back({c.fd, (short)(POLLIN | (c.out.empty() ? 0 : POLLOUT)), 0});
+                for (Conn& c : conns) // a closing connection is not read any more
+                    fds.push_back({c.fd, (short)((c.closeAfterWrite ? 0 : POLLIN) | (c.out.empty() ? 0 : POLLOUT)), 0});
             }
             int n = poll(fds.data(), fds.size(), 50);
             if (n < 0 && errno != EINTR) break;
@@ -466,8 +490,11 @@ struct Host::Impl {
                 if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) { c.closeAfterWrite = true; c.out.clear(); c.sse = false; }
                 if ((p.revents & POLLIN) && !c.closeAfterWrite) {
                     char buf[4096];
-                    for (;;) {
+                    // The rest waits for the next pass: the lock is let go
+                    // and the messages so far are handled in between.
+                    for (size_t taken = 0; taken < kMaxReadPerPass;) {
                         ssize_t r = recv(c.fd, buf, sizeof buf, 0);
+                        if (r > 0) taken += (size_t)r;
                         if (r > 0 && c.ws) {
                             c.wsIn.append(buf, (size_t)r);
                             parseWs(c);
@@ -503,6 +530,10 @@ struct Host::Impl {
                         d.sse = false;
                     }
                 }
+                const auto now = std::chrono::steady_clock::now();
+                if (d.out.empty() || d.lastWrite > d.progress) d.progress = now;
+                else if (now - d.progress > kStallTimeout) { d.out.clear(); d.sse = false; d.closeAfterWrite = true; }
+                if (!d.sse && !d.ws && !d.closeAfterWrite && now - d.opened > kRequestTimeout) d.closeAfterWrite = true;
                 if (d.sse && d.out.size() > kMaxSseBacklog) { d.out.clear(); d.sse = false; d.closeAfterWrite = true; }
             }
             for (size_t i = 0; i < conns.size();) {

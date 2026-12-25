@@ -8,6 +8,7 @@
 #include <strings.h>
 #include "sim/engine_classes.h"
 #include "sim/net_object.h"
+#include "sim/sim_state.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/console.h"
@@ -37,10 +38,32 @@ ScriptObject* firstOfClass(const char* cls) {
 
 // The mission object a geometry hit is reported as (see containers.h).
 // Moller-Trumbore over the gathered triangles.
+bool castGeometryPart(const Point3F& a, const Point3F& b, const Point3F& from, const Point3F& to, float& bestT,
+                      Point3F& normal, uint32_t mask, const ScriptObject** owner);
+
+// A long ray is followed in parts, near end first, so that it does not gather
+// everything in the box around it.
 bool castGeometry(const Point3F& a, const Point3F& b, float& bestT, Point3F& normal, uint32_t mask,
                   const ScriptObject** owner) {
-    const Point3F lo{std::min(a.x, b.x) - 0.1f, std::min(a.y, b.y) - 0.1f, std::min(a.z, b.z) - 0.1f};
-    const Point3F hi{std::max(a.x, b.x) + 0.1f, std::max(a.y, b.y) + 0.1f, std::max(a.z, b.z) + 0.1f};
+    constexpr float PartLength = 48.0f;
+    const float dx = b.x - a.x, dy = b.y - a.y;
+    const float length = std::sqrt(dx * dx + dy * dy);
+    const int parts = std::isfinite(length) ? std::clamp((int)std::ceil(std::min(length, 1e6f) / PartLength), 1, 64) : 1;
+    bool hit = false;
+    for (int i = 0; i < parts; ++i) {
+        const float t0 = (float)i / parts, t1 = (float)(i + 1) / parts;
+        const Point3F from = i ? add(a, mul(sub(b, a), t0)) : a, to = i + 1 < parts ? add(a, mul(sub(b, a), t1)) : b;
+        if (castGeometryPart(a, b, from, to, bestT, normal, mask, owner)) hit = true;
+        if (hit && bestT <= t1) break; // the other parts are farther off
+    }
+    return hit;
+}
+
+// Hits along a -> b, on the triangles near from -> to.
+bool castGeometryPart(const Point3F& a, const Point3F& b, const Point3F& from, const Point3F& to, float& bestT,
+                      Point3F& normal, uint32_t mask, const ScriptObject** owner) {
+    const Point3F lo{std::min(from.x, to.x) - 0.1f, std::min(from.y, to.y) - 0.1f, std::min(from.z, to.z) - 0.1f};
+    const Point3F hi{std::max(from.x, to.x) + 0.1f, std::max(from.y, to.y) + 0.1f, std::max(from.z, to.z) + 0.1f};
     std::vector<PlayerPrediction::Triangle> tris;
     std::vector<const ScriptObject*> owners;
     // The static geometry the mask names (each piece is its object's type).
@@ -236,6 +259,58 @@ bool worldBox(ScriptObject* object, Point3F& min, Point3F& max) {
     return false;
 }
 
+namespace {
+// The object's type bits and reach; kept for the length of a server tick
+// unless a datablock or the object's scale changes.
+const SceneObject::SearchInfo& searchInfo(ScriptObject* object, SceneObject& scene) {
+    auto& info = scene.searchInfo;
+    if (info.geometry < 0) info.geometry = isGeometryClass(object->className);
+    const uint64_t tick = SimState::runningTick(), revision = ScriptEngine::instance().shapeRevision;
+    if (tick && info.tick == tick && info.shapeRevision == revision &&
+        std::equal(scene.scale, scene.scale + 3, info.scale))
+        return info;
+    info.type = typeMask(object);
+    info.reach = -1;
+    info.tick = tick;
+    info.shapeRevision = revision;
+    std::copy(scene.scale, scene.scale + 3, info.scale);
+    ShapeBase* shape = tick ? scene.asShape() : nullptr;
+    if (!shape) return info;
+    const Point3F p = position(object);
+    float reach = 0;
+    auto include = [&](const Point3F& lo, const Point3F& hi) {
+        const float x = std::max(std::fabs(lo.x - p.x), std::fabs(hi.x - p.x));
+        const float y = std::max(std::fabs(lo.y - p.y), std::fabs(hi.y - p.y));
+        const float z = std::max(std::fabs(lo.z - p.z), std::fabs(hi.z - p.z));
+        reach = std::max(reach, std::sqrt(x * x + y * y + z * z));
+    };
+    Point3F lo, hi;
+    worldBox(object, lo, hi);
+    include(lo, hi);
+    float clo[3], chi[3];
+    if (shape->worldBox(clo, chi)) include({clo[0], clo[1], clo[2]}, {chi[0], chi[1], chi[2]});
+    if (!dynamic_cast<PlayerObject*>(shape) && Engine::instance().filesys && shape->collisionBox(clo, chi))
+        include({clo[0], clo[1], clo[2]}, {chi[0], chi[1], chi[2]});
+    if (std::isfinite(reach)) info.reach = reach + 0.5f;
+    return info;
+}
+
+bool outOfReach(const SceneObject& scene, float reach, const Point3F& min, const Point3F& max) {
+    if (reach < 0) return false;
+    const float x = scene.transform[3], y = scene.transform[7], z = scene.transform[11];
+    return x + reach < min.x || x - reach > max.x || y + reach < min.y || y - reach > max.y ||
+           z + reach < min.z || z - reach > max.z;
+}
+} // namespace
+
+bool mayTouch(ScriptObject* object, const Point3F& min, const Point3F& max) {
+    auto* scene = object && object->engine ? object->engine->asScene() : nullptr;
+    // The reach is only kept during a tick; without it this check would cost
+    // as much as the full one.
+    if (!SimState::runningTick()) return scene != nullptr;
+    return scene && !outOfReach(*scene, searchInfo(object, *scene).reach, min, max);
+}
+
 Point3F worldBoxCenter(ScriptObject* object) {
     Point3F lo, hi;
     worldBox(object, lo, hi);
@@ -279,11 +354,17 @@ bool castRay(const Point3F& a, const Point3F& b, uint32_t mask, RayInfo& info, c
             hit = true;
         }
     }
-    for (auto& [key, candidate] : ScriptEngine::instance().objects) {
-        if (!candidate || !candidate->engine || isGeometryClass(candidate->className)) continue;
+    const Point3F rayMin{std::min(a.x, b.x), std::min(a.y, b.y), std::min(a.z, b.z)};
+    const Point3F rayMax{std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)};
+    for (ScriptObject* candidate : ScriptEngine::instance().activeObjects) {
+        // Only scene objects have a box to hit.
+        auto* scene = candidate->engine ? candidate->engine->asScene() : nullptr;
+        if (!scene) continue;
+        const auto& found = searchInfo(candidate, *scene);
+        if (found.geometry) continue;
+        const uint32_t type = found.type;
+        if (!(type & mask) || outOfReach(*scene, found.reach, rayMin, rayMax)) continue;
         if (std::find(exempt.begin(), exempt.end(), candidate) != exempt.end()) continue;
-        const uint32_t type = typeMask(candidate);
-        if (!(type & mask)) continue;
         // ShapeBase::castRay tests the shape's LOS/collision meshes: a shape
         // without them (a marker) stops no ray. Players hit by their box.
         Point3F lo, hi, n;
@@ -399,10 +480,11 @@ ScriptObject* forceFieldInBox(const Point3F& lo, const Point3F& hi) {
 
 std::vector<ScriptObject*> findObjects(const Point3F& min, const Point3F& max, uint32_t mask) {
     std::vector<ScriptObject*> out;
-    for (auto& [key, object] : ScriptEngine::instance().objects) {
-        auto* scene = object ? dynamic_cast<SceneObject*>(object->engine.get()) : nullptr;
+    for (ScriptObject* object : ScriptEngine::instance().activeObjects) {
+        auto* scene = object->engine ? object->engine->asScene() : nullptr;
         if (!scene || !scene->inContainer()) continue;
-        if (!(typeMask(object) & mask)) continue;
+        const auto& found = searchInfo(object, *scene);
+        if (!(found.type & mask) || outOfReach(*scene, found.reach, min, max)) continue;
         Point3F lo, hi;
         worldBox(object, lo, hi);
         if (hi.x < min.x || lo.x > max.x || hi.y < min.y || lo.y > max.y || hi.z < min.z || lo.z > max.z) continue;

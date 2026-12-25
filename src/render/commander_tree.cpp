@@ -1,3 +1,4 @@
+#include <array>
 // GuiCommanderTree, from the shipped client: the commander screen's list of
 // categories (Teammates, Tactical Assets, ..., Waypoints) and the targets in
 // each, which selects, hilights and commands through the commander map.
@@ -376,6 +377,15 @@ public:
     }
 
     bool updateEntries() {
+        // Which ghost each target belongs to (targetObject for every row).
+        std::array<const GhostEntry*, 512> owners{};
+        if (DemoParser* parser = connection()) {
+            const GhostTracker& tracker = parser->getGhostTracker();
+            for (int index : tracker.getAllIndices())
+                if (const GhostEntry* g = tracker.getGhost(index);
+                    g && g->targetId >= 0 && g->targetId < (int)owners.size() && !owners[(size_t)g->targetId])
+                    owners[(size_t)g->targetId] = g;
+        }
         DemoParser* parser = connection();
         if (!parser) return false;
         syncTargets();
@@ -398,7 +408,7 @@ public:
                 if (!ti || ti->name.empty() || ti->type.empty()) continue;
                 // TargetInfo::CommanderListRender (1 << NumHudRenderImages).
                 if (ti->sensorGroup != myGroup && !(ti->renderFlags & 0x100)) continue;
-                const GhostEntry* obj = targetObject(e->targetId);
+                const GhostEntry* obj = e->targetId >= 32 && e->targetId < (int)owners.size() ? owners[(size_t)e->targetId] : nullptr;
                 if (!(e->flags & ResolvedFlag) && obj) {
                     e->flags |= ResolvedFlag;
                     if (const V12::DecodedDataBlock* db = dataBlock(obj->datablockId)) {

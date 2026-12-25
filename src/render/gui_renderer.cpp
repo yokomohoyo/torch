@@ -183,26 +183,14 @@ static std::vector<std::string> guiChildren(ScriptObject* parent) {
         // By id: two controls can share a name (a dialog the script rebuilt), and the id says which.
         names.push_back(std::to_string(engine.objectId(child)));
     };
-    auto count = parent->internals.find("__childCount");
-    if (count != parent->internals.end()) {
-        const int childCount = std::max(0, count->second.toInt());
-        for (int i = 0; i < childCount; ++i) {
-            auto child = parent->internals.find("__child" + std::to_string(i));
-            if (child != parent->internals.end())
-                addChild(engine.findObject(child->second.toString().c_str()));
-        }
+    if (!parent->members.empty()) {
+        for (int id : parent->members) addChild(engine.objectById(id));
         return names;
     }
 
     // Older GUI objects may only have a parent back-link and no SimGroup
     // child list; keep the fallback deterministic while honoring that link.
-    std::vector<ScriptObject*> kids;
-    for (auto& [key, obj] : engine.objects) {
-        if (!obj) continue;
-        auto pit = obj->internals.find("parent");
-        if (pit != obj->internals.end() && engine.findObject(pit->second.toString().c_str()) == parent)
-            kids.push_back(obj);
-    }
+    std::vector<ScriptObject*> kids = engine.objectsDeclaredIn(parent);
     std::sort(kids.begin(), kids.end(), [](const ScriptObject* a, const ScriptObject* b) { return a->id < b->id; });
     for (auto* kid : kids) addChild(kid);
     return names;
@@ -2150,6 +2138,19 @@ static bool drawShellNinePatch(Renderer& r, const std::string& base,
     return true;
 }
 
+void GuiShared::syncMessageText(GuiControl& ctl, const ScriptObject& vector) {
+    if (ctl.messageRevision == vector.messageRevision && (vector.messageRevision || vector.messageLines.empty())) {
+        if (!vector.messageRevision) ctl.text.clear();
+        return;
+    }
+    ctl.messageRevision = vector.messageRevision;
+    ctl.text.clear();
+    for (const auto& line : vector.messageLines) {
+        if (&line != &vector.messageLines.front()) ctl.text += '\n';
+        ctl.text += line.text.toString();
+    }
+}
+
 // Forward declaration with clip support
 static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canvas,
     float scrollOfsX, float scrollOfsY, const ClipRect* clip);
@@ -2231,7 +2232,7 @@ static void computeContentExtent(GuiControl* ctl) {
             auto vectorIt = n->fields.find("messageVector");
             if (vectorIt != n->fields.end()) {
                 if (auto* vector = ScriptEngine::instance().findObject(vectorIt->second.c_str()))
-                    lines = std::max(1, vector->internals["__lineCount"].toInt());
+                    lines = std::max(1, (int)vector->messageLines.size());
             } else {
                 lines = 1 + (int)std::count(n->text.begin(), n->text.end(), '\n');
             }
@@ -3179,6 +3180,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 saved.restore();
             }
         } mlClip{r, {}, false};
+        float visibleTop = clip ? clip->y : -1e9f, visibleBottom = clip ? clip->y + clip->h : 1e9f;
         if (ctl->parent && ctl->parent->className == "GuiControl" && ctl->parent->extentX > 0 && ctl->parent->extentY > 0) {
             const auto [px, py] = guiControlAbsolutePosition(ctl->parent, canvas);
             float cx = px + scrollOfsX, cy = py + scrollOfsY, cxe = cx + ctl->parent->extentX, cye = cy + ctl->parent->extentY;
@@ -3195,20 +3197,15 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 glEnable(GL_SCISSOR_TEST);
                 glScissor(sx, sy, sw, sh);
                 mlClip.on = true;
+                visibleTop = cy;
+                visibleBottom = cye;
             }
         }
         // Rich text renderer — parses GuiMLTextCtrl markup tags
         auto vectorIt = ctl->fields.find("messageVector");
         if (vectorIt != ctl->fields.end()) {
-            if (auto* vector = ScriptEngine::instance().findObject(vectorIt->second.c_str())) {
-                const int count = vector->internals["__lineCount"].toInt();
-                std::string lines;
-                for (int i = 0; i < count; ++i) {
-                    if (i) lines += "\n";
-                    lines += vector->internals["__line" + std::to_string(i)].toString();
-                }
-                ctl->text = lines;
-            }
+            if (auto* vector = ScriptEngine::instance().findObject(vectorIt->second.c_str()))
+                GuiShared::syncMessageText(*ctl, *vector);
         }
         auto* prof = getProfile(ctl->profileName);
         if (prof) font = getProfileFont(prof);
@@ -3374,8 +3371,35 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             flushSpan(spans, cur);
             return spans;
         };
-        ctl->mlTagPositions.clear();
-        auto spans = parseRich(ctl->text);
+        // The text is laid out again only when it, its width or its fonts change.
+        struct Placed { int span; float x; float w; std::string text; };
+        struct MlLayout {
+            std::string text;
+            float width = 0;
+            Font* font = nullptr;
+            unsigned fonts = 0;
+            std::array<ColorF, 10> colours;
+            std::vector<RichSpan> spans;
+            std::vector<std::vector<Placed>> lines;
+            float tallest = 0;
+        };
+        auto layout = std::static_pointer_cast<MlLayout>(ctl->mlLayout);
+        const unsigned fontRevision = Engine::instance().renderer().fontRevision;
+        const bool laidOut = layout && layout->font == font && layout->fonts == fontRevision &&
+            layout->width == mlWidth && layout->text == ctl->text &&
+            !memcmp(layout->colours.data(), colourTable, sizeof colourTable);
+        if (!laidOut) {
+            layout = std::make_shared<MlLayout>();
+            layout->text = ctl->text;
+            layout->width = mlWidth;
+            layout->font = font;
+            layout->fonts = fontRevision;
+            std::copy(std::begin(colourTable), std::end(colourTable), layout->colours.begin());
+            layout->spans = parseRich(ctl->text);
+            ctl->mlLayout = layout;
+            ctl->mlTagPositions.clear();
+        }
+        auto& spans = layout->spans;
         // GuiMLTextCtrl::reflow: text flows from the left margin and wraps at
         // the right margin; a tab moves to the next stop; once a line is done
         // each right/center justified run aligns within its margins.
@@ -3387,8 +3411,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             Font* f = spanFont(sp);
             return f ? f->measure(t.c_str(), 1.0f).x : (float)t.size() * 8;
         };
-        struct Placed { int span; float x; float w; std::string text; };
-        std::vector<std::vector<Placed>> mlLines;
+        auto& mlLines = layout->lines;
         std::vector<Placed> mlLine;
         auto rightOf = [&](const RichSpan& sp) { return sp.rmargin >= 0 ? std::min(sp.rmargin, mlWidth) : mlWidth; };
         auto finishLine = [&]() {
@@ -3412,8 +3435,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             mlLine.clear();
         };
         float pen = 0;
-        for (int si = 0; si < (int)spans.size(); ++si) {
+        for (int si = 0; !laidOut && si < (int)spans.size(); ++si) {
             const RichSpan& sp = spans[si];
+            if (sp.kind == 0 && sp.bitmap.empty())
+                if (const Font* f = spanFont(sp)) layout->tallest = std::max(layout->tallest, (float)f->charHeight);
             if (sp.kind == 4) {
                 ctl->mlTagPositions.emplace(sp.tagId,(float)mlLines.size() * (font ? font->charHeight : 12));
                 continue;
@@ -3432,6 +3457,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             if (!sp.bitmap.empty()) {
                 Texture* tex = Engine::instance().renderer().loadTexture(sp.bitmap.c_str());
                 const float bw = tex ? (float)tex->width : 0;
+                if (tex) layout->tallest = std::max(layout->tallest, (float)tex->height);
                 if (pen + bw > rightOf(sp) && !mlLine.empty()) { finishLine(); pen = sp.lmargin; }
                 mlLine.push_back({si, pen, bw, {}});
                 pen += bw;
@@ -3475,7 +3501,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 rest = rest.substr(cut + 1);
             }
         }
-        if (!mlLine.empty() || mlLines.empty()) finishLine();
+        if (!laidOut && (!mlLine.empty() || mlLines.empty())) finishLine();
         // GuiMessageVectorCtrl (autoSizeHeight): the control is as tall as
         // its wrapped lines, and a view scrolled to the bottom stays there as
         // lines arrive (lineInserted) -- its position inside the scroll
@@ -3496,8 +3522,12 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         }
         float lineY = y + 2;
         const float lineH = (float)font->charHeight;
+        // Lines outside the clipped area are not drawn (a line's tallest
+        // picture or glyph may still reach into it from above).
+        const float reach = std::max(lineH, layout->tallest) * 2;
         for (const auto& placedLine : mlLines) {
-            if (lineY < y) { lineY += lineH; continue; } // scrolled off the top
+            if (lineY < y || lineY + reach < visibleTop) { lineY += lineH; continue; } // scrolled off the top
+            if (lineY > visibleBottom + lineH) break;
             for (const Placed& placed : placedLine) {
                 const RichSpan& sp = spans[placed.span];
                 const float px = x + 2 + placed.x;

@@ -242,6 +242,10 @@ static MisObject parseMisObject(const std::string& input, size_t& pos,
     }
 
     // Parse objects and datablocks
+    // Where each keyword occurs next; searched again only once passed, so a
+    // file without one of them is not scanned to its end for every object.
+    size_t nextNew = 0, nextDatablock = 0;
+    bool searched = false;
     while (pos < clean.size()) {
         // Look for "new" or "datablock"
         auto findKeyword = [&](const char* keyword) {
@@ -254,8 +258,12 @@ static MisObject parseMisObject(const std::string& input, size_t& pos,
             }
             return std::string::npos;
         };
-        size_t found = findKeyword("new");
-        size_t dbFound = findKeyword("datablock");
+        if (!searched || (nextNew != std::string::npos && nextNew < pos)) nextNew = findKeyword("new");
+        if (!searched || (nextDatablock != std::string::npos && nextDatablock < pos))
+            nextDatablock = findKeyword("datablock");
+        searched = true;
+        size_t found = nextNew;
+        size_t dbFound = nextDatablock;
         if (dbFound != std::string::npos && (found == std::string::npos || dbFound < found)) {
             if (budget.objects >= MisParseBudget::MaxObjects) {
                 budget.exceeded = true;

@@ -36,6 +36,9 @@ struct Interiors {
     float minX = 0, minY = 0;
     int resX = 0, resY = 0;
     std::vector<std::vector<int>> cells;
+    // The last search that took each triangle, so none is taken twice.
+    mutable std::vector<uint32_t> seen;
+    mutable uint32_t search = 0;
 };
 
 struct State {
@@ -217,6 +220,19 @@ void buildGrid(Interiors& in) {
     in.cells.clear();
     in.resX = in.resY = 0;
     if (in.triangles.empty()) return;
+    // Triangles no search can reach would stretch the grid without end.
+    size_t kept = 0;
+    for (size_t i = 0; i < in.triangles.size(); ++i) {
+        bool usable = true;
+        for (const Point3F* v : {&in.triangles[i].a, &in.triangles[i].b, &in.triangles[i].c})
+            usable = usable && std::fabs(v->x) < 1e7f && std::fabs(v->y) < 1e7f && std::isfinite(v->z);
+        if (!usable) continue;
+        in.triangles[kept] = in.triangles[i];
+        in.owners[kept++] = in.owners[i];
+    }
+    in.triangles.resize(kept);
+    in.owners.resize(kept);
+    if (!kept) return;
     float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
     for (const auto& t : in.triangles)
         for (const Point3F* v : {&t.a, &t.b, &t.c}) {
@@ -225,6 +241,21 @@ void buildGrid(Interiors& in) {
         }
     in.minX = minX;
     in.minY = minY;
+    // Buildings far apart get larger cells, not more memory.
+    constexpr double MaxCells = 1 << 20, MaxEntries = 1 << 24;
+    auto entries = [&] {
+        double total = 0;
+        for (const auto& t : in.triangles) {
+            const float lx = std::min({t.a.x, t.b.x, t.c.x}), hx = std::max({t.a.x, t.b.x, t.c.x});
+            const float ly = std::min({t.a.y, t.b.y, t.c.y}), hy = std::max({t.a.y, t.b.y, t.c.y});
+            total += (std::floor((hx - lx) / in.cell) + 2.0) * (std::floor((hy - ly) / in.cell) + 2.0);
+        }
+        return total;
+    };
+    const double least = 4.0 * in.triangles.size();
+    while (((double)(maxX - minX) / in.cell + 2) * ((double)(maxY - minY) / in.cell + 2) > MaxCells ||
+           entries() > std::max(MaxEntries, 2 * least))
+        in.cell *= 2;
     in.resX = std::max(1, (int)std::ceil((maxX - minX) / in.cell) + 1);
     in.resY = std::max(1, (int)std::ceil((maxY - minY) / in.cell) + 1);
     in.cells.assign((size_t)in.resX * in.resY, {});
@@ -315,12 +346,15 @@ void gatherGeometry(const Point3F& min, const Point3F& max, bool withTerrain, bo
         auto cellOf = [&](float v, float lo, int res) { return std::clamp((int)std::floor((v - lo) / in.cell), 0, res - 1); };
         const int x0 = cellOf(min.x, in.minX, in.resX), x1 = cellOf(max.x, in.minX, in.resX);
         const int y0 = cellOf(min.y, in.minY, in.resY), y1 = cellOf(max.y, in.minY, in.resY);
-        std::vector<char> seen(in.triangles.size(), 0);
+        if (in.seen.size() != in.triangles.size() || ++in.search == 0) {
+            in.seen.assign(in.triangles.size(), 0);
+            in.search = 1;
+        }
         for (int y = y0; y <= y1; ++y)
             for (int x = x0; x <= x1; ++x)
                 for (int i : in.cells[(size_t)y * in.resX + x]) {
-                    if (seen[i]) continue;
-                    seen[i] = 1;
+                    if (in.seen[i] == in.search) continue;
+                    in.seen[i] = in.search;
                     const auto& t = in.triangles[i];
                     if (std::max({t.a.x, t.b.x, t.c.x}) < min.x || std::min({t.a.x, t.b.x, t.c.x}) > max.x ||
                         std::max({t.a.y, t.b.y, t.c.y}) < min.y || std::min({t.a.y, t.b.y, t.c.y}) > max.y ||

@@ -370,6 +370,7 @@ void Renderer::shutdown() {
         if (font) { font->destroy(); delete font; }
     }
     fontCache.clear();
+    ++fontRevision;
     defaultFont = nullptr;
     for (auto* shader : impl->shaders) {
         if (shader) { shader->destroy(); delete shader; }
@@ -1530,7 +1531,7 @@ void Texture::load(const uint8_t* data, size_t size, bool retainDecodedPixels) {
     // stb_image does not decode WebP. The optional libwebp dependency keeps
     // builds portable while allowing generated .webp companions when present.
     if (data && size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
-        if (WebPGetInfo(data, size, &w, &h)) pixels = WebPDecodeRGBA(data, size, &w, &h);
+        if (WebPGetInfo(data, size, &w, &h) && w <= 8192 && h <= 8192) pixels = WebPDecodeRGBA(data, size, &w, &h);
     } else
 #endif
     pixels = stbi_load_from_memory(data, (int)size, &w, &h, &channels, 4);
@@ -1994,9 +1995,11 @@ Font* Renderer::getFont(const char* name, int size) {
 void Renderer::addFont(Font* font) {
     if (!font || !font->loaded) return;
     fontCache[fontKey(font->fontName, font->fontSize)] = font;
+    ++fontRevision;
 }
 
 void Renderer::setFontScale(float scale) {
+    ++fontRevision;
     for (auto& [key, ft] : fontCache) {
         if (ft) ft->defaultScale = scale;
     }

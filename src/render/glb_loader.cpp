@@ -153,12 +153,14 @@ static JVal parseArr(const char*& p, int depth) {
     if (*p == ']') { ++p; return v; }
     while (true) {
         if (!*p) return v; // end of input: stop (prevents infinite loop)
+        const char* const before = p;
         if (v.a.size() >= kMaxJSONArray) skipValue(p); // cap stored, still consume
         else v.a.push_back(parseVal(p, depth + 1));
         skipWS(p);
         if (*p == ']') { ++p; return v; }
         if (*p == ',') ++p;
         skipWS(p);
+        if (p == before) ++p; // nothing here was a value: always make progress
     }
 }
 
@@ -170,6 +172,7 @@ static JVal parseObj(const char*& p, int depth) {
     if (*p == '}') { ++p; return v; }
     while (true) {
         if (!*p) return v; // end of input: stop (prevents infinite loop)
+        const char* const before = p;
         skipWS(p);
         std::string key = parseStr(p);
         skipWS(p);
@@ -179,6 +182,7 @@ static JVal parseObj(const char*& p, int depth) {
         skipWS(p);
         if (*p == '}') { ++p; return v; }
         if (*p == ',') ++p;
+        if (p == before) ++p;
     }
 }
 
@@ -520,6 +524,8 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
     for (size_t i = 0; i < nodes.size(); ++i)
         if (nodes[i]["extras"]["treePart"].t == JType::Str) treeParts = true;
     std::vector<std::vector<size_t>> sourceParts(meshArr.size());
+    // Primitives may share accessors, so their total is limited as well.
+    int64_t geometryLeft = 32000000;
 
     for (size_t m = 0; m < meshArr.size(); m++) {
         const JVal& primArr = meshArr[m]["primitives"];
@@ -570,6 +576,10 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
                 const int fiberCount = std::min({accessors[(size_t)positionIndex].count,
                     accessors[(size_t)widthIndex].count, accessors[(size_t)bendIndex].count,
                     accessors[(size_t)tipIndex].count, accessors[(size_t)normalIndex].count});
+                // Every fibre has its own three half-float position.
+                if (fiberCount <= 0 || (size_t)fiberCount > binLen / 6 ||
+                    (int64_t)fiberCount * 14 > geometryLeft) continue;
+                geometryLeft -= (int64_t)fiberCount * 14;
                 MeshData fibers;
                 fibers.vertices.reserve((size_t)fiberCount * 5);
                 fibers.indices.reserve((size_t)fiberCount * 9);
@@ -648,6 +658,16 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
 
             // Get vertex data pointers
             size_t vertBase = (size_t)posBV.byteOffset + (size_t)posA.byteOffset;
+            const size_t indexStart = (size_t)idxBV.byteOffset + (size_t)idxA.byteOffset;
+            // The counts are the file's own claim: its data has to be there.
+            auto present = [&](size_t start, int count, int stride, size_t last) {
+                return count > 0 && stride > 0 && start <= binLen && last <= binLen - start &&
+                    (size_t)(count - 1) <= (binLen - start - last) / (size_t)stride;
+            };
+            if (!present(vertBase, vertexCount, vertStride, 12) ||
+                !present(indexStart, indexCount, idxStride, (size_t)std::max(0, idxStride)) ||
+                (int64_t)vertexCount + indexCount > geometryLeft) continue;
+            geometryLeft -= (int64_t)vertexCount + indexCount;
             size_t nrmBase = 0, uv0Base = 0;
             int nrmStride = 0, nrmComponent = 0, uv0Stride = 0;
             bool hasNormals = false, hasUVs = false;

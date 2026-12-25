@@ -623,6 +623,9 @@ struct VirtualMachine::Impl {
     std::unordered_map<std::string, VMValue> globals;
     std::unordered_map<std::string, NativeFunc> natives;
     std::vector<ArgFrame> argFrames;
+    // Files unloaded while compiled code runs; freed once none does.
+    int running = 0;
+    std::vector<DSOFile*> unloaded;
 
     // Current variable/object/field context
     std::string curVar;
@@ -635,6 +638,7 @@ struct VirtualMachine::Impl {
 VirtualMachine::VirtualMachine(ScriptEngine* engine) : impl(new Impl(engine)) {}
 VirtualMachine::~VirtualMachine() {
     for (auto dso : impl->loaded) delete dso;
+    for (auto dso : impl->unloaded) delete dso;
     delete impl;
 }
 
@@ -648,7 +652,8 @@ bool VirtualMachine::unloadScript(const char* name) {
     for (auto it = impl->loaded.begin(); it != impl->loaded.end();) {
         if (*it && (*it)->filename == name) {
             RemoteDebug::forgetCompiledFile(*it);
-            delete *it;
+            if (impl->running) impl->unloaded.push_back(*it);
+            else delete *it;
             it = impl->loaded.erase(it);
             removed = true;
         } else {
@@ -893,6 +898,15 @@ VMValue VirtualMachine::executeTopLevel(DSOFile* dso) {
 
 VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                                 const std::vector<VMValue>& args, bool methodCall) {
+    struct RunningGuard {
+        Impl* vm;
+        explicit RunningGuard(Impl* v) : vm(v) { ++vm->running; }
+        ~RunningGuard() {
+            if (--vm->running) return;
+            for (auto* file : vm->unloaded) delete file;
+            vm->unloaded.clear();
+        }
+    } runningGuard{impl};
     const bool topLevel = startIp == kTopLevelIp;
     if (topLevel) startIp = 0;
     VMContext ctx;
@@ -1607,10 +1621,13 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     ScriptObject* obj = frame->curNewObject;
                     const bool datablock = frame->curNewIsDatablock;
                     VMContext::NewObject entry{obj, datablock, VMValue(0)};
+                    const std::string newName = obj->name;
                     entry.id = datablock ? tsObjects->registerNewDatablock(obj)
                                          : tsObjects->registerNewObject(obj, enclosing);
                     // A redeclared datablock is merged into the existing one and freed.
-                    if (datablock) entry.obj = ScriptEngine::instance().findDataBlock(obj->name.c_str());
+                    if (datablock) entry.obj = ScriptEngine::instance().findDataBlock(newName);
+                    // An object its own onAdd deleted encloses nothing.
+                    else if (entry.id.toInt() == 0) entry.obj = nullptr;
                     frame->createStack.push_back(entry);
                     frame->curNewObject = nullptr;
                 }
@@ -1874,6 +1891,9 @@ std::string ScriptEngine::objectDataBlock(ScriptObject* object) {
 
 void ScriptEngine::objectAdded(ScriptObject* object) {
     if (!object || object->internals["__added"].toBool()) return;
+    // The script callbacks below can delete the object.
+    const int addedId = objectId(object);
+    const auto deleted = [&] { return objectById(addedId) != object; };
     object->internals["__added"] = VMValue(1);
     if (EngineClasses::isA(object->className, "SimDataBlock")) registerDataBlock(object);
     EngineObjects::attach(object);
@@ -1888,8 +1908,10 @@ void ScriptEngine::objectAdded(ScriptObject* object) {
             const VMValue self(objectId(object));
             if (!block.empty() && callsScriptOnNewDataBlock(cls))
                 tsInstance->callObjectMethod(block, "onNewDataBlock", {self});
+            if (deleted()) return;
             if (!block.empty() && callsScriptOnAdd(cls))
                 tsInstance->callObjectMethod(block, "onAdd", {self});
+            if (deleted()) return;
             if (auto* game = dynamic_cast<GameBase*>(object->engine.get())) game->onAdded();
             return;
         }
@@ -1914,6 +1936,7 @@ bool ScriptEngine::setObjectField(ScriptObject* object, const std::string& field
     const VMValue old = it == object->fields.end() ? VMValue() : it->second;
     if (it == object->fields.end()) object->fields[field] = value;
     else it->second = value;
+    if (object->internals.count("__datablockKey") || strcasecmp(field.c_str(), "dataBlock") == 0) ++shapeRevision;
     if (!sameObjectValue(old, value) && tsInstance) {
         const std::string callback = object->className + "::onFieldModified";
         if (tsInstance->hasFunction(callback))
@@ -1926,8 +1949,10 @@ bool ScriptEngine::addDeleteNotify(ScriptObject* listener, ScriptObject* target)
     if (!listener || !target || listener == target) return false;
     const std::string key = objectKey(listener);
     if (std::find(target->deleteNotifyListeners.begin(), target->deleteNotifyListeners.end(), key) ==
-        target->deleteNotifyListeners.end())
+        target->deleteNotifyListeners.end()) {
         target->deleteNotifyListeners.push_back(key);
+        listener->deleteNotifyTargets.push_back(objectId(target));
+    }
     return true;
 }
 
@@ -1936,25 +1961,20 @@ bool ScriptEngine::clearDeleteNotify(ScriptObject* listener, ScriptObject* targe
     auto& listeners = target->deleteNotifyListeners;
     const auto oldSize = listeners.size();
     listeners.erase(std::remove(listeners.begin(), listeners.end(), objectKey(listener)), listeners.end());
+    auto& targets = listener->deleteNotifyTargets;
+    targets.erase(std::remove(targets.begin(), targets.end(), target->id), targets.end());
     return oldSize != listeners.size();
 }
 
 // Drop `childKey` from a SimGroup's member list; false if it was not a member.
 static bool removeSimGroupChild(ScriptObject* group, const std::string& childKey) {
-    const int count = group->internals["__childCount"].toInt();
-    for (int i = 0; i < count; ++i) {
-        if (group->internals["__child" + std::to_string(i)].toString() != childKey) continue;
-        for (int j = i + 1; j < count; ++j)
-            group->internals["__child" + std::to_string(j - 1)] =
-                group->internals["__child" + std::to_string(j)];
-        group->internals.erase("__child" + std::to_string(count - 1));
-        group->internals["__childCount"] = VMValue(count - 1);
-        return true;
-    }
-    return false;
+    const auto it = std::find(group->members.begin(), group->members.end(), std::atoi(childKey.c_str()));
+    if (it == group->members.end()) return false;
+    group->members.erase(it);
+    return true;
 }
 
-// SimSet::addObject / SimGroup::addObject. A set lists members (__childN)
+// SimSet::addObject / SimGroup::addObject. A set lists members
 // and each member records the sets it is in (__sets); an object is in one
 // SimGroup at a time (__parent), so adding it to a group moves it.
 bool ScriptEngine::isSimSet(ScriptObject* object) {
@@ -1964,10 +1984,7 @@ bool ScriptEngine::isSimGroup(ScriptObject* object) {
     return object && EngineClasses::isA(object->className, "SimGroup");
 }
 static bool setHasMember(ScriptObject* set, const std::string& key) {
-    const int count = set->internals["__childCount"].toInt();
-    for (int i = 0; i < count; ++i)
-        if (set->internals["__child" + std::to_string(i)].toString() == key) return true;
-    return false;
+    return std::find(set->members.begin(), set->members.end(), std::atoi(key.c_str())) != set->members.end();
 }
 static std::vector<std::string> memberSets(ScriptObject* object) {
     std::vector<std::string> sets;
@@ -2010,9 +2027,7 @@ bool ScriptEngine::addToSet(ScriptObject* set, ScriptObject* object) {
         sets.push_back(setKey);
         storeMemberSets(object, sets);
     }
-    const int count = set->internals["__childCount"].toInt();
-    set->internals["__child" + std::to_string(count)] = VMValue(key);
-    set->internals["__childCount"] = VMValue(count + 1);
+    set->members.push_back(objectId(object));
     ++objectTreeRevision;
     PathManager::membershipChanged(set, object);
     return true;
@@ -2046,21 +2061,15 @@ bool ScriptEngine::deleteScriptObject(const std::string& name) {
     object->internals["__deleting"] = VMValue(1);
 
     std::vector<std::string> children;
-    for (const auto& [childName, child] : objects) {
-        if (!child) continue;
-        const auto parent = child->internals.find("parent");
-        if (parent != child->internals.end() && findObject(parent->second.toString().c_str()) == object)
-            children.push_back(childName);
-    }
+    for (ScriptObject* child : objectsDeclaredIn(object)) children.push_back(std::to_string(child->id));
+    declaredChildren.erase(object->id);
     // SimGroup::onRemove deletes the group's members too; a SimSet only
     // lets go of them.
-    const int memberCount = object->internals["__childCount"].toInt();
     if (isSimGroup(object) || !isSimSet(object))
-        for (int i = 0; i < memberCount; ++i)
-            children.push_back(object->internals["__child" + std::to_string(i)].toString());
+        for (int id : object->members) children.push_back(std::to_string(id));
     else
-        for (int i = 0; i < memberCount; ++i)
-            if (auto* member = findObject(object->internals["__child" + std::to_string(i)].toString().c_str())) {
+        for (int id : object->members)
+            if (auto* member = objectById(id)) {
                 auto sets = memberSets(member);
                 sets.erase(std::remove(sets.begin(), sets.end(), objectName), sets.end());
                 storeMemberSets(member, sets);
@@ -2118,9 +2127,10 @@ bool ScriptEngine::deleteScriptObject(const std::string& name) {
                 tsInstance->callFunction(callback, {VMValue(listenerName), VMValue(object->id)});
         }
     }
-    for (auto& [remainingName, remaining] : objects) {
-        if (!remaining || remaining == object) continue;
-        auto& notifications = remaining->deleteNotifyListeners;
+    for (int targetId : object->deleteNotifyTargets) {
+        ScriptObject* target = objectById(targetId);
+        if (!target || target == object) continue;
+        auto& notifications = target->deleteNotifyListeners;
         notifications.erase(std::remove(notifications.begin(), notifications.end(), objectName),
                             notifications.end());
     }
@@ -2727,13 +2737,9 @@ bool ScriptEngine::init() {
         if (!groupObject) return VMValue(0);
         // Members added with add() plus objects declared inside the group.
         // Members, plus objects linked only by a declared parent.
-        int count = groupObject->internals["__childCount"].toInt();
+        int count = (int)groupObject->members.size();
         const std::string groupKey = engine.objectKey(groupObject);
-        for (const auto& [name, object] : ScriptEngine::instance().objects) {
-            if (!object) continue;
-            const auto it = object->internals.find("parent");
-            if (it == object->internals.end() || engine.findObject(it->second.toString().c_str()) != groupObject)
-                continue;
+        for (ScriptObject* object : engine.objectsDeclaredIn(groupObject)) {
             const auto member = object->internals.find("__parent");
             if (member != object->internals.end() && member->second.toString() == groupKey) continue;
             ++count;
@@ -4469,12 +4475,11 @@ bool ScriptEngine::init() {
     // SimSet::isMember / bringToFront / pushToBack (console/simBase.cc).
     auto setMembers = [](ScriptObject* set) {
         std::vector<VMValue> members;
-        const int count = set->internals["__childCount"].toInt();
-        for (int i = 0; i < count; ++i) members.push_back(set->internals["__child" + std::to_string(i)]);
+        for (int id : set->members) members.push_back(VMValue(std::to_string(id)));
         return members;
     };
     auto storeMembers = [](ScriptObject* set, const std::vector<VMValue>& members) {
-        for (size_t i = 0; i < members.size(); ++i) set->internals["__child" + std::to_string(i)] = members[i];
+        for (size_t i = 0; i < members.size() && i < set->members.size(); ++i) set->members[i] = members[i].toInt();
     };
     tsInstance->registerNative("SimSet::isMember", [setMembers](const auto& args) -> VMValue {
         auto& engine = ScriptEngine::instance();
@@ -7988,25 +7993,18 @@ bool ScriptEngine::init() {
         GuiControl* pageDown=getListCtrl("chatPageDown");
         const bool adjustPosition=pageDown&&pageDown->visible;
         const int maxLines=std::max(0,ts->getGlobal("$pref::HudMessageLogSize").toInt());
-        int count=std::max(0,vector->internals["__lineCount"].toInt());
-        while (!adjustPosition&&count>0&&count>=maxLines) {
-            const int tag=vector->internals["__lineTag0"].toInt();
+        auto& lines=vector->messageLines;
+        while (!adjustPosition&&!lines.empty()&&(int)lines.size()>=maxLines) {
+            const int tag=lines.front().tag.toInt();
+            lines.pop_front();
             if (tag!=0) {
                 if (ScriptObject* tagged=ScriptEngine::instance().findObject(std::to_string(tag).c_str()))
                     ScriptEngine::instance().deleteScriptObject(tagged->name);
             }
-            for (int i=1;i<count;++i) {
-                vector->internals["__line"+std::to_string(i-1)]=vector->internals["__line"+std::to_string(i)];
-                vector->internals["__lineTag"+std::to_string(i-1)]=vector->internals["__lineTag"+std::to_string(i)];
-            }
-            vector->internals.erase("__line"+std::to_string(count-1));
-            vector->internals.erase("__lineTag"+std::to_string(count-1));
-            --count;
         }
         const VMValue lastTarget=ts->getGlobal("$LastHudTarget");
-        vector->internals["__line"+std::to_string(count)]=text;
-        vector->internals["__lineTag"+std::to_string(count)]=lastTarget;
-        vector->internals["__lineCount"]=VMValue(count+1);
+        lines.push_back({VMValue(text),lastTarget});
+        vector->messagesChanged();
         ts->setGlobal("$LastHudTarget",VMValue(0));
         if (pageDown) {
             pageDown->visible=adjustPosition;
@@ -8018,8 +8016,7 @@ bool ScriptEngine::init() {
             }
         }
         control->hudLines.clear();
-        for (int i=0;i<count+1;++i)
-            control->hudLines.push_back(vector->internals["__line"+std::to_string(i)].toString());
+        for (const auto& line:lines) control->hudLines.push_back(line.text.toString());
         return VMValue("");
     };
     auto hudCommandAddLine = [getListCtrl](const auto& args) -> VMValue {
@@ -8134,7 +8131,8 @@ bool ScriptEngine::init() {
         } else if (auto* obj = ScriptEngine::instance().findObject(cname.c_str());
                    obj && obj->className == "MessageVector") {
             obj->internals.clear();
-            obj->internals["__lineCount"] = VMValue(0);
+            obj->messageLines.clear();
+            obj->messagesChanged();
             return VMValue("");
         }
         return VMValue(1);
@@ -10272,7 +10270,8 @@ bool ScriptEngine::init() {
             return VMValue(ctl->children[index]->name);
         }
         if (auto* group = ScriptEngine::instance().findObject(args[0].toString().c_str()))
-            return group->internals["__child" + std::to_string(index)];
+            return index >= 0 && index < (int)group->members.size()
+                ? VMValue(std::to_string(group->members[index])) : VMValue();
         return VMValue("");
     });
     tsInstance->registerNative("getCount", [getListCtrl](const auto& args) -> VMValue {
@@ -10280,7 +10279,7 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl) {
             if (auto* group = ScriptEngine::instance().findObject(args[0].toString().c_str()))
-                return VMValue(group->internals["__childCount"].toInt());
+                return VMValue((int32_t)group->members.size());
             return VMValue(0);
         }
         if (ctl->className == "GuiTreeView") return VMValue((int32_t)ctl->treeItems.size());
@@ -10651,7 +10650,7 @@ bool ScriptEngine::init() {
                     if (vectorIt != child->fields.end()) {
                         if (auto* vector = ScriptEngine::instance().findObject(vectorIt->second.c_str()))
                             contentHeight = std::max(contentHeight,
-                                vector->internals["__lineCount"].toInt() * 14.0f);
+                                (float)vector->messageLines.size() * 14.0f);
                     }
                     for (auto* nested : child->children) measure(nested);
                 };
@@ -10802,10 +10801,16 @@ bool ScriptEngine::init() {
             ctl->checked = !ctl->checked;
         else if (ctl->className == "GuiRadioCtrl" || strcasecmp(type.c_str(), "RadioButton") == 0)
             ctl->checked = true;
+        // The callback can delete the button.
+        const std::string controlName = ctl->name;
         if (auto* ts = ScriptEngine::instance().ts())
-            ts->callObjectMethod(ctl->name, "onAction", {});
-        if (ctl->onClick) ctl->onClick();
-        else if (!ctl->command.empty()) Console::instance().execute(ctl->command.c_str());
+            ts->callObjectMethod(controlName, "onAction", {});
+        ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        const auto onClick = ctl->onClick;
+        const std::string command = ctl->command;
+        if (onClick) onClick();
+        else if (!command.empty()) Console::instance().execute(command.c_str());
         return VMValue("");
     });
     // HudWeaponInvBase getters (recordings.cs saves the weapon and inventory
@@ -10963,25 +10968,7 @@ bool ScriptEngine::init() {
         return VMValue(1);
     });
     auto messageVectorCount = [](ScriptObject* vector) {
-        return vector ? vector->internals["__lineCount"].toInt() : 0;
-    };
-    auto refreshMessageVector = [](ScriptObject* vector) {
-        if (!vector || !Engine::instance().hasGuiRenderer()) return;
-        const int count=std::max(0,vector->internals["__lineCount"].toInt());
-        std::string text;
-        for (int i=0;i<count;++i) {
-            if (i) text.push_back('\n');
-            text+=vector->internals["__line"+std::to_string(i)].toString();
-        }
-        auto& gui=Engine::instance().guiRenderer();
-        for (const auto& [id,object]:ScriptEngine::instance().objects) {
-            if (!object || !EngineClasses::isA(object->className,"GuiMessageVectorCtrl")) continue;
-            GuiControl* control=gui.findControl(object->name);
-            if (!control) continue;
-            auto attached=control->fields.find("messageVector");
-            if (attached!=control->fields.end() && attached->second==vector->name)
-                control->text=text;
-        }
+        return vector ? (int)vector->messageLines.size() : 0;
     };
     tsInstance->registerNative("MessageVector::getNumLines",
         [messageVectorCount](const auto& args) -> VMValue {
@@ -10995,12 +10982,12 @@ bool ScriptEngine::init() {
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             const int index = args[1].toInt();
             if (!vector) return VMValue("");
-            if (index < 0 || index >= vector->internals["__lineCount"].toInt()) {
+            if (index < 0 || index >= (int)vector->messageLines.size()) {
                 Console::instance().printf(LogLevel::Error,
                     "MessageVector::getLineText: line index out of range [%d]", index);
                 return VMValue("");
             }
-            return vector->internals["__line" + std::to_string(index)];
+            return vector->messageLines[(size_t)index].text;
         });
     tsInstance->registerNative("MessageVector::getLineTag",
         [](const auto& args) -> VMValue {
@@ -11008,22 +10995,22 @@ bool ScriptEngine::init() {
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             const int index = args[1].toInt();
             if (!vector) return VMValue(0);
-            if (index < 0 || index >= vector->internals["__lineCount"].toInt()) {
+            if (index < 0 || index >= (int)vector->messageLines.size()) {
                 Console::instance().printf(LogLevel::Error,
                     "MessageVector::getLineTag: line index out of range [%d]", index);
                 return VMValue(0);
             }
-            return vector->internals["__lineTag" + std::to_string(index)];
+            return vector->messageLines[(size_t)index].tag;
         });
     tsInstance->registerNative("MessageVector::getLineIndexByTag",
         [](const auto& args) -> VMValue {
             if (args.size() < 2) return VMValue(-1);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(-1);
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             const int tag = args[1].toInt();
             for (int i = 0; i < count; ++i)
-                if (vector->internals["__lineTag" + std::to_string(i)].toInt() == tag)
+                if (vector->messageLines[(size_t)i].tag.toInt() == tag)
                     return VMValue(i);
             return VMValue(-1);
         });
@@ -11032,58 +11019,42 @@ bool ScriptEngine::init() {
             if (args.size() < 2) return VMValue("");
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue("");
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             const int tag = args[1].toInt();
             for (int i = 0; i < count; ++i)
-                if (vector->internals["__lineTag" + std::to_string(i)].toInt() == tag)
-                    return vector->internals["__line" + std::to_string(i)];
+                if (vector->messageLines[(size_t)i].tag.toInt() == tag)
+                    return vector->messageLines[(size_t)i].text;
             return VMValue("");
         });
     tsInstance->registerNative("MessageVector::insertLine",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.size() < 3) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(0);
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             const int position = args[1].toInt();
             if (position < 0 || position > count) {
                 Console::instance().printf(LogLevel::Error,"MessageVector::insertLine: invalid line index [%d]",position);
                 return VMValue(0);
             }
-            for (int i = count; i > position; --i) {
-                vector->internals["__line" + std::to_string(i)] =
-                    vector->internals["__line" + std::to_string(i - 1)];
-                vector->internals["__lineTag" + std::to_string(i)] =
-                    vector->internals["__lineTag" + std::to_string(i - 1)];
-            }
-            vector->internals["__line" + std::to_string(position)] = args[2];
-            vector->internals["__lineTag" + std::to_string(position)] =
-                args.size() > 3 ? args[3] : VMValue(0);
-            vector->internals["__lineCount"] = VMValue(count + 1);
-            refreshMessageVector(vector);
+            vector->messageLines.insert(vector->messageLines.begin() + position,
+                                        {args[2], args.size() > 3 ? args[3] : VMValue(0)});
+            vector->messagesChanged();
             return VMValue(1);
         });
     tsInstance->registerNative("MessageVector::deleteLine",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.size() < 2) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(0);
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             const int position = args[1].toInt();
             if (position < 0 || position >= count) {
                 Console::instance().printf(LogLevel::Error,"MessageVector::deleteLine: invalid line index [%d]",position);
                 return VMValue(0);
             }
-            for (int i = position + 1; i < count; ++i) {
-                vector->internals["__line" + std::to_string(i - 1)] =
-                    vector->internals["__line" + std::to_string(i)];
-                vector->internals["__lineTag" + std::to_string(i - 1)] =
-                    vector->internals["__lineTag" + std::to_string(i)];
-            }
-            vector->internals.erase("__line" + std::to_string(count - 1));
-            vector->internals.erase("__lineTag" + std::to_string(count - 1));
-            vector->internals["__lineCount"] = VMValue(count - 1);
-            refreshMessageVector(vector);
+            vector->messageLines.erase(vector->messageLines.begin() + position);
+            vector->messagesChanged();
             return VMValue(1);
         });
     // ChannelVector: the IRC channel's member list (id, nick, flags per index).
@@ -11180,37 +11151,26 @@ bool ScriptEngine::init() {
             return VMValue(1);
         });
     tsInstance->registerNative("MessageVector::pushFrontLine",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.size() < 2) return VMValue("");
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue("");
-            const int count = vector->internals["__lineCount"].toInt();
-            for (int i = count; i > 0; --i) {
-                vector->internals["__line" + std::to_string(i)] =
-                    vector->internals["__line" + std::to_string(i - 1)];
-                vector->internals["__lineTag" + std::to_string(i)] =
-                    vector->internals["__lineTag" + std::to_string(i - 1)];
-            }
-            vector->internals["__line0"] = args[1];
-            vector->internals["__lineTag0"] = args.size() > 2 ? args[2] : VMValue(0);
-            vector->internals["__lineCount"] = VMValue(count + 1);
-            refreshMessageVector(vector);
+            vector->messageLines.push_front({args[1], args.size() > 2 ? args[2] : VMValue(0)});
+            vector->messagesChanged();
             return VMValue("");
         });
     tsInstance->registerNative("MessageVector::popBackLine",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.empty()) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(0);
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             if (count <= 0) {
                 Console::instance().printf(LogLevel::Error,"MessageVector::popBackLine: vector is empty");
                 return VMValue(0);
             }
-            vector->internals.erase("__line" + std::to_string(count - 1));
-            vector->internals.erase("__lineTag" + std::to_string(count - 1));
-            vector->internals["__lineCount"] = VMValue(count - 1);
-            refreshMessageVector(vector);
+            vector->messageLines.pop_back();
+            vector->messagesChanged();
             return VMValue(1);
         });
     tsInstance->registerNative("MessageVector::dump",
@@ -11231,10 +11191,10 @@ bool ScriptEngine::init() {
                 return VMValue("");
             }
             if (args.size() > 2) file << args[2].toString() << '\n';
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             file << count << '\n';
             for (int i = 0; i < count; ++i) {
-                const std::string message = vector->internals["__line" + std::to_string(i)].toString();
+                const std::string message = vector->messageLines[(size_t)i].text.toString();
                 std::string escaped;
                 escaped.reserve(message.size()*2);
                 for (unsigned char c : message) {
@@ -11260,54 +11220,42 @@ bool ScriptEngine::init() {
                             break;
                     }
                 }
-                file << vector->internals["__lineTag" + std::to_string(i)].toInt()
+                file << vector->messageLines[(size_t)i].tag.toInt()
                      << ' ' << escaped << '\n';
             }
             return VMValue("");
         });
     tsInstance->registerNative("MessageVector::pushBackLine",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.size() < 2) return VMValue("");
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue("");
-            const int count = vector->internals["__lineCount"].toInt();
-            vector->internals["__line" + std::to_string(count)] = args[1];
-            vector->internals["__lineTag" + std::to_string(count)] =
-                args.size() > 2 ? args[2] : VMValue(0);
-            vector->internals["__lineCount"] = VMValue(count + 1);
-            refreshMessageVector(vector);
+            vector->messageLines.push_back({args[1], args.size() > 2 ? args[2] : VMValue(0)});
+            vector->messagesChanged();
             return VMValue("");
         });
     tsInstance->registerNative("MessageVector::popFrontLine",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.empty()) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(0);
-            const int count = vector->internals["__lineCount"].toInt();
+            const int count = (int)vector->messageLines.size();
             if (count <= 0) {
                 Console::instance().printf(LogLevel::Error,"MessageVector::popFrontLine: vector is empty");
                 return VMValue(0);
             }
-            for (int i = 1; i < count; ++i) {
-                vector->internals["__line" + std::to_string(i - 1)] =
-                    vector->internals["__line" + std::to_string(i)];
-                vector->internals["__lineTag" + std::to_string(i - 1)] =
-                    vector->internals["__lineTag" + std::to_string(i)];
-            }
-            vector->internals.erase("__line" + std::to_string(count - 1));
-            vector->internals.erase("__lineTag" + std::to_string(count - 1));
-            vector->internals["__lineCount"] = VMValue(count - 1);
-            refreshMessageVector(vector);
+            vector->messageLines.pop_front();
+            vector->messagesChanged();
             return VMValue(1);
         });
     tsInstance->registerNative("MessageVector::clear",
-        [refreshMessageVector](const auto& args) -> VMValue {
+        [](const auto& args) -> VMValue {
             if (args.empty()) return VMValue("");
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue("");
             vector->internals.clear();
-            vector->internals["__lineCount"] = VMValue(0);
-            refreshMessageVector(vector);
+            vector->messageLines.clear();
+            vector->messagesChanged();
             return VMValue("");
         });
     tsInstance->registerNative("attach", [getListCtrl](const auto& args) -> VMValue {
@@ -11316,12 +11264,7 @@ bool ScriptEngine::init() {
         if (!vector || !EngineClasses::isA(vector->className, "MessageVector")) return VMValue(0);
         if (auto* ctl = getListCtrl(args[0].toString())) {
             ctl->fields["messageVector"] = args[1].toString();
-            const int count=std::max(0,vector->internals["__lineCount"].toInt());
-            ctl->text.clear();
-            for (int i=0;i<count;++i) {
-                if (i) ctl->text.push_back('\n');
-                ctl->text+=vector->internals["__line"+std::to_string(i)].toString();
-            }
+            GuiShared::syncMessageText(*ctl,*vector);
             return VMValue(1);
         }
         return VMValue(0);
@@ -14216,8 +14159,9 @@ bool ScriptEngine::init() {
             }
             auto* group = engine.findObject(args[0].toString().c_str());
             if (!group) return VMValue(0);
-            const std::string key = group->internals["__child" + std::to_string(args[1].toInt())].toString();
-            if (auto* child = engine.findObject(key.c_str())) return VMValue(engine.objectId(child));
+            const int member = args[1].toInt();
+            if (member < 0 || member >= (int)group->members.size()) return VMValue(0);
+            if (auto* child = engine.objectById(group->members[member])) return VMValue(engine.objectId(child));
             return VMValue(0);
         }
         const int index = args[1].toInt();
@@ -14276,6 +14220,8 @@ void ScriptEngine::shutdown() {
     for (const auto& name : names) deleteScriptObject(name);
     objects.clear();
     objectsById.clear();
+    activeObjects.clear();
+    declaredChildren.clear();
     nextDatablockObjectId_ = 3;
     nextDynamicObjectId_ = 2051;
     if (tsInstance) tsInstance->clearScheduledEvents();
@@ -14566,8 +14512,12 @@ int ScriptEngine::allocateObjectId(bool datablock) {
 
 int ScriptEngine::objectId(ScriptObject* object) {
     if (!object) return 0;
-    if (object->id == 0) object->id = allocateObjectId(false);
-    objectsById[object->id] = object;
+    // Only a new id goes into the table: writing it on every call would put
+    // an object back that has been deleted in the meantime.
+    if (object->id == 0) {
+        object->id = allocateObjectId(false);
+        objectsById[object->id] = object;
+    }
     return object->id;
 }
 
@@ -14594,8 +14544,9 @@ ScriptObject* ScriptEngine::createEngineObject(const std::string& className, con
     object->name = name;
     addObject(object);
     if (tsInstance && !name.empty()) tsInstance->setGlobal(name, VMValue(name));
+    const int id = object->id;
     objectAdded(object);
-    return object;
+    return objectById(id) == object ? object : nullptr; // onAdd may delete it
 }
 
 void ScriptEngine::registerDataBlock(ScriptObject* object) {
@@ -14642,15 +14593,14 @@ ScriptObject* ScriptEngine::findDataBlock(const std::string& name) const {
 void ScriptEngine::dataBlockModified(ScriptObject* object) {
     if (object && object->internals.count("__datablockKey"))
         object->internals["__datablockKey"] = VMValue(++nextDataBlockModifiedKey_);
+    ++shapeRevision;
 }
 
 void ScriptEngine::deleteDataBlocks() {
     ScriptObject* group = findObject("DataBlockGroup");
     if (group) {
-        std::vector<std::string> members;
-        const int count = group->internals["__childCount"].toInt();
-        for (int i = 0; i < count; ++i) members.push_back(group->internals["__child" + std::to_string(i)].toString());
-        for (auto it = members.rbegin(); it != members.rend(); ++it) deleteScriptObject(*it);
+        const std::vector<int> members = group->members;
+        for (auto it = members.rbegin(); it != members.rend(); ++it) deleteScriptObject(std::to_string(*it));
     }
     nextDatablockObjectId_ = 3;
     nextDataBlockModifiedKey_ = 0;
@@ -14678,12 +14628,41 @@ std::string ScriptEngine::canonicalName(const std::string& handle) {
     return object ? objectKey(object) : handle;
 }
 
+// Classes that never carry engine state (see activeObjects).
+static bool isInertClass(const std::string& cls) {
+    static std::unordered_map<std::string, bool> cache;
+    if (const auto it = cache.find(cls); it != cache.end()) return it->second;
+    const bool inert = !EngineObjects::hasState(cls) &&
+        (cls == "ScriptObject" || cls == "SimGroup" || cls == "SimSet" || EngineClasses::isA(cls, "SimDataBlock") ||
+         EngineClasses::isA(cls, "GuiControl"));
+    if (inert) cache.emplace(cls, true); // a class can still be registered later
+    return inert;
+}
+
+std::vector<ScriptObject*> ScriptEngine::objectsDeclaredIn(ScriptObject* object) {
+    std::vector<ScriptObject*> out;
+    const auto declared = object ? declaredChildren.find(object->id) : declaredChildren.end();
+    if (declared == declaredChildren.end()) return out;
+    for (int id : declared->second) {
+        ScriptObject* child = objectById(id);
+        if (!child || std::find(out.begin(), out.end(), child) != out.end()) continue;
+        const auto link = child->internals.find("parent");
+        if (link != child->internals.end() && findObject(link->second.toString().c_str()) == object) out.push_back(child);
+    }
+    return out;
+}
+
 void ScriptEngine::addObject(ScriptObject* object) {
     if (!object) return;
     const std::string key = objectKey(object);
+    objectsById[object->id] = object;
     auto existing = objects.find(key);
     if (existing != objects.end() && existing->second == object) return;
     objects[key] = object;
+    if (object->activeIndex < 0 && !isInertClass(object->className)) {
+        object->activeIndex = (int)activeObjects.size();
+        activeObjects.push_back(object);
+    }
     ++objectTreeRevision;
     if (!object->name.empty()) {
         auto& taken = nameDictionary_[lowerName(object->name)];
@@ -14698,6 +14677,13 @@ void ScriptEngine::removeObject(ScriptObject* object) {
     if (it != objects.end() && it->second == object) {
         objects.erase(it);
         ++objectTreeRevision;
+    }
+    if (object->activeIndex >= 0) {
+        ScriptObject* last = activeObjects.back();
+        activeObjects[object->activeIndex] = last;
+        last->activeIndex = object->activeIndex;
+        activeObjects.pop_back();
+        object->activeIndex = -1;
     }
     if (!object->name.empty()) {
         auto named = nameDictionary_.find(lowerName(object->name));
@@ -14776,14 +14762,12 @@ ScriptObject* ScriptEngine::findObject(const char* name) {
             slash = path.find('/', pos);
             const std::string segment = path.substr(pos, slash - pos);
             ScriptObject* next = nullptr;
-            auto countIt = current->internals.find("__childCount");
-            const int count = countIt == current->internals.end() ? 0 : countIt->second.toInt();
-            for (int i = 0; i < count && !next; ++i) {
-                auto child = current->internals.find("__child" + std::to_string(i));
-                if (child == current->internals.end()) continue;
-                ScriptObject* member = findObject(child->second.toString().c_str());
-                if (member && !member->name.empty() && strcasecmp(member->name.c_str(), segment.c_str()) == 0)
+            for (int id : current->members) {
+                ScriptObject* member = objectById(id);
+                if (member && !member->name.empty() && strcasecmp(member->name.c_str(), segment.c_str()) == 0) {
                     next = member;
+                    break;
+                }
             }
             current = next;
         }

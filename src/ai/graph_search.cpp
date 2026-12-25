@@ -401,6 +401,9 @@ GraphHookRequest::~GraphHookRequest() {
 
 // Called on mission cycle - basically a re-construct.
 void GraphHookRequest::reset() {
+    // The pair goes back to the graph it came from, if that is still in use.
+    if (mPairLookup >= 0 && NavigationGraph::gotOneWeCanUse() && gNavGraph->incarnation() == mIncarnation)
+        gNavGraph->destroyPairOfHooks(mPairLookup);
     mIncarnation = -1;
     mPairLookup = -1;
 }

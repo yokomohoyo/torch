@@ -285,32 +285,51 @@ Point3F AIConnection::getHideLocation(const Point3F& targetPoint, float range, c
 
 void AIConnection::process(ShapeBase* ctrlObject) {
     if (!ctrlObject) return;
+    // Every script call below can delete a task, the bot or what it controls:
+    // tasks are looked up again after each, and kept while they run.
+    auto held = [](const std::string& key) {
+        ScriptObject* object = key.empty() ? nullptr : ScriptEngine::instance().findObject(key.c_str());
+        return std::dynamic_pointer_cast<AITask>(object ? object->engine : nullptr);
+    };
+    const std::string selfKey = ScriptEngine::instance().objectKey(script);
+    const std::string controlKey = ScriptEngine::instance().objectKey(ctrlObject->script);
+    auto gone = [&] {
+        return EngineObjects::find(selfKey) != this || EngineObjects::find(controlKey) != ctrlObject;
+    };
     // update the task queue: the highest weight is the current task
-    AITask* highestWeightTask = nullptr;
+    float highestWeight = 0;
     std::string highestKey;
     for (const auto& key : std::vector<std::string>(mTaskList)) {
-        auto* task = EngineObjects::get<AITask>(key);
+        auto task = held(key);
         if (!task) continue;
         task->calcWeight(this);
-        if (!highestWeightTask || task->getWeight() > highestWeightTask->getWeight()) {
-            highestWeightTask = task;
+        if (!EngineObjects::get<AITask>(key)) continue;
+        if (highestKey.empty() || task->getWeight() > highestWeight) {
+            highestWeight = task->getWeight();
             highestKey = key;
         }
     }
+    if (gone()) return;
     // Path needs team for avoiding threats
     mPath.setTeam(ServerTargets::connectionSensorGroup(*this));
-    if (highestWeightTask && mCurrentTask != highestKey) {
-        if (AITask* current = currentTask()) current->retire(this);
-        highestWeightTask->assume(this);
-        mCurrentTask = highestKey;
-        mCurrentTaskTime = now();
+    if (!highestKey.empty() && mCurrentTask != highestKey) {
+        if (auto current = held(mCurrentTask)) current->retire(this);
+        if (auto highest = held(highestKey)) {
+            highest->assume(this);
+            mCurrentTask = highestKey;
+            mCurrentTaskTime = now();
+        }
     }
-    if (AITask* current = currentTask()) current->monitor(this);
+    if (gone()) return;
+    if (auto current = held(mCurrentTask)) current->monitor(this);
+    if (gone()) return;
 
     if (auto* myPlayer = dynamic_cast<PlayerObject*>(ctrlObject)) {
         initProcessVars(myPlayer);
         if (AIStep* s = step()) s->process(this, myPlayer);
+        if (gone()) return;
         if (mTurretMountedId <= 0) processEngagement(myPlayer);
+        if (gone()) return;
         if (myPlayer->mount.empty()) processMovement(myPlayer);
         else processVehicleMovement(myPlayer);
     } else if (auto* myVehicle = dynamic_cast<VehicleObject*>(ctrlObject)) {
@@ -469,11 +488,11 @@ void AIConnection::updateDetectionTable(PlayerObject* player) {
     if (now() < mBlindedTimer) return;
     if (--mPlayerDetectionCounter > 0) return;
     ScriptObject* group = ScriptEngine::instance().findObject("ClientGroup");
-    const int count = group ? group->internals["__childCount"].toInt() : 0;
+    const int count = group ? (int)group->members.size() : 0;
     if (count <= 1) return;
     auto client = [&](int index) -> GameConnection* {
-        auto it = group->internals.find("__child" + std::to_string(index));
-        return it == group->internals.end() ? nullptr : EngineObjects::get<GameConnection>(it->second.toString());
+        return index < 0 || index >= count ? nullptr
+                                           : EngineObjects::get<GameConnection>(std::to_string(group->members[index]));
     };
     if (++mPlayerDetectionIndex >= count) mPlayerDetectionIndex = 0;
     GameConnection* targClient = client(mPlayerDetectionIndex);

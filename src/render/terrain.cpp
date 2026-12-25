@@ -331,6 +331,7 @@ void TerrainBlock::reset() {
     splatPixels0.clear();
     splatPixels1.clear();
     heights.clear();
+    heightRangeKnown = false;
     emptySquares.clear();
     size = 256;
     heightScale = 1.0f;
@@ -675,6 +676,7 @@ bool TerrainBlock::buildMaterialMap() {
 }
 
 void TerrainBlock::generateMesh() {
+    heightRangeKnown = false;
     if (shoreHeights.loaded) shoreHeights.destroy();
     if (heights.empty()) return;
 

@@ -29,6 +29,17 @@ public:
 
 class SceneObject : public NetObject {
 public:
+    SceneObject* asScene() override { return this; }
+    // What the container searches need to pass over the object quickly
+    // (SimContainer; good for one server tick).
+    struct SearchInfo {
+        uint64_t tick = 0, shapeRevision = 0;
+        uint32_t type = 0;
+        float reach = -1; // its boxes stay within this of its position; -1: not known
+        float scale[3] = {0, 0, 0};
+        int8_t geometry = -1;
+    };
+    SearchInfo searchInfo;
     // In the scene container (searches, rays, collision); a MissionMarker
     // only joins it while the mission is edited.
     virtual bool inContainer() const { return true; }

@@ -248,15 +248,19 @@ const Icon* build(const std::string& key, const std::array<std::string, NumImage
     static std::map<std::string, std::pair<std::array<std::string, NumImages>, std::unique_ptr<Built>>> cache;
     auto it = cache.find(key);
     if (it != cache.end() && it->second.first == desc) return &it->second.second->icon;
-    auto built = std::make_unique<Built>();
+    // Map entries keep the Icon's address, so an icon that is defined again
+    // changes in place.
+    auto& slot = cache[key];
+    if (!slot.second) slot.second = std::make_unique<Built>();
+    auto& built = slot.second;
+    built->icon = {};
+    built->owned.clear();
     for (int i = 0; i < NumImages; ++i) {
         auto image = construct(desc[i]);
         built->icon.images[i] = image.get();
         if (image) built->owned.push_back(std::move(image));
     }
-    auto& slot = cache[key];
     slot.first = desc;
-    slot.second = std::move(built);
     return &slot.second->icon;
 }
 
@@ -1080,24 +1084,24 @@ void CommanderMap::drawIcon(const CommanderIcons::Image* img, const int rect[4],
     Texture* tex = nullptr;
     if (img->type == CommanderIcons::Image::Static) tex = img->texture;
     else {
-        const int n = (int)img->frames.size(), spd = std::max(1, img->animationSpeed);
-        int f = -1;
+        const int64_t n = (int64_t)img->frames.size(), spd = std::max(1, img->animationSpeed);
+        int64_t f = -1;
         switch (img->animationType) {
-            case CommanderIcons::Image::Looping: f = (int)((time % (uint32_t)(spd * n)) / spd); break;
+            case CommanderIcons::Image::Looping: f = ((int64_t)time % (spd * n)) / spd; break;
             case CommanderIcons::Image::FlipFlop:
                 if (n > 1) {
-                    f = (int)((time % (uint32_t)((2 * n - 2) * spd)) / spd);
+                    f = ((int64_t)time % ((2 * n - 2) * spd)) / spd;
                     if (f >= n) f = n - (f - n) - 2;
                 } else f = 0;
                 break;
             case CommanderIcons::Image::OneShot:
-                if ((int32_t)time < spd * n) f = (int)(time / spd);
+                if ((int64_t)time < spd * n) f = (int64_t)time / spd;
                 break;
         }
         if (f < 0) return;
         // (The shipped build clamps to n, one past the last frame.)
-        f = std::max(0, std::min(f, n - 1));
-        tex = img->frames[f];
+        f = std::max<int64_t>(0, std::min(f, n - 1));
+        tex = img->frames[(size_t)f];
     }
     if (!tex) return;
     Engine::instance().renderer().drawTexturedRectUV({(float)rect[0], (float)rect[1], 0},

@@ -321,7 +321,7 @@ void AudioSystem::update(const Point3F& listenerPos, const Point3F& listenerVel,
                     [transient](const SoundSource* other) {
                         return other && other->scheduledBuffer == transient;
                     });
-                if (!inUse && transient->durationMs == 0) {
+                if (!inUse && transient->transient) {
                     for (auto mapIt = impl->buffers.begin(); mapIt != impl->buffers.end(); ++mapIt) {
                         if (mapIt->second == transient) {
                             impl->buffers.erase(mapIt);
@@ -811,8 +811,8 @@ SoundSource* AudioSystem::playPcm16(const int16_t* samples, size_t count,
         delete buffer;
         return nullptr;
     }
-    // A zero duration marks this buffer as transient; normal authored buffers
-    // are owned by the path cache and always retain their decoded duration.
+    // Freed with its source; authored buffers belong to the path cache.
+    buffer->transient = true;
     buffer->durationMs = 0;
     source->setVolume(std::max(0.0f, volume) * channelVolume(VoiceAudioType));
     source->play(buffer);
@@ -969,7 +969,7 @@ void AudioSystem::releaseSource(SoundSource* source) {
     source->destroy();
     impl->sources.erase(it);
     delete source;
-    if (transient && transient->durationMs == 0) {
+    if (transient && transient->transient) {
         for (auto mapIt = impl->buffers.begin(); mapIt != impl->buffers.end(); ++mapIt) {
             if (mapIt->second == transient) {
                 impl->buffers.erase(mapIt);

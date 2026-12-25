@@ -198,9 +198,8 @@ const std::vector<std::string>& PlayerObject::actionNames() {
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     std::vector<std::string> names;
-    const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-    if (!bytes.empty()) {
-        DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+    if (const auto decoded = decodedShape(shapeFile)) {
+        const DTSLoadResult& shape = *decoded;
         std::vector<DTSShape::Animation> animations = shape.animations;
         // The constructor whose baseShape is this shape.
         ScriptObject* ctor = nullptr;

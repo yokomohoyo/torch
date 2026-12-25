@@ -41,11 +41,8 @@ std::string objectField(ScriptObject* o, const char* name) {
 std::vector<ScriptObject*> members(ScriptObject* set) {
     std::vector<ScriptObject*> out;
     if (!set || !engine().isSimSet(set)) return out;
-    const int count = std::clamp(set->internals["__childCount"].toInt(), 0, 65536);
-    for (int i = 0; i < count; ++i) {
-        ScriptObject* child = engine().findObject(set->internals["__child" + std::to_string(i)].toString().c_str());
-        if (child) out.push_back(child);
-    }
+    for (int id : set->members)
+        if (ScriptObject* child = engine().objectById(id)) out.push_back(child);
     return out;
 }
 

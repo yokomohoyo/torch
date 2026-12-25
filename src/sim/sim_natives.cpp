@@ -360,10 +360,8 @@ void registerSimNatives(TorqueScript& ts) {
         SimState::server().gravity = gravity;
         auto& engine = ScriptEngine::instance();
         if (ScriptObject* group = engine.findObject("ClientGroup")) {
-            const int count = group->internals["__childCount"].toInt();
-            for (int i = 0; i < count; ++i) {
-                auto* connection = EngineObjects::get<GameConnection>(
-                    group->internals["__child" + std::to_string(i)].toString());
+            for (int member : group->members) {
+                auto* connection = EngineObjects::get<GameConnection>(std::to_string(member));
                 if (!connection) continue;
                 auto event = std::make_shared<NetEventOut>();
                 event->classIndex = 5; // GravityEvent

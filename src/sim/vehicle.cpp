@@ -1405,9 +1405,8 @@ const std::vector<WheeledVehicleObject::WheelData>* shapeWheels(const std::strin
     auto it = cache.find(key);
     if (it == cache.end()) {
         std::vector<WheeledVehicleObject::WheelData> wheels;
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            const DTSLoadResult& shape = *decoded;
             auto find = [&](const std::string& name, bool node) {
                 if (node) {
                     for (size_t n = 0; n < shape.nodes.size(); ++n)

@@ -51,10 +51,8 @@ int intField(const GuiControl& ctl, const char* name, int fallback) {
 std::vector<ScriptObject*> members(ScriptObject* set) {
     std::vector<ScriptObject*> out;
     if (!set) return out;
-    const int count = std::clamp(set->internals["__childCount"].toInt(), 0, 65536);
-    for (int i = 0; i < count; ++i)
-        if (ScriptObject* child = engine().findObject(set->internals["__child" + std::to_string(i)].toString().c_str()))
-            out.push_back(child);
+    for (int id : set->members)
+        if (ScriptObject* child = engine().objectById(id)) out.push_back(child);
     return out;
 }
 

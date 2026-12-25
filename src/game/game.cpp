@@ -10127,7 +10127,8 @@ void Game::update(float dt) {
                 if (missionChanged)
                     tryLoadDemoMission(requestedMission);
                 delete block;
-                if (demoPlaying && demoParser && (demoBlocksDone % 500) == 0) {
+                // For rewinding, which a live match does not do.
+                if (demoPlaying && demoParser && !demoLive && (demoBlocksDone % 500) == 0) {
                     demoSnapshots[demoBlocksDone] = demoParser->captureSnapshot();
                     demoViewSnapshots[demoBlocksDone] = captureDemoView();
                 }

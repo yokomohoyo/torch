@@ -544,9 +544,18 @@ struct TerrainBlock {
     void heightRange(float& lo, float& hi) const {
         lo = hi = 0.0f;
         if (heights.empty()) return;
-        const auto [mn, mx] = std::minmax_element(heights.begin(), heights.end());
-        lo = *mn * heightScale; hi = *mx * heightScale;
+        if (!heightRangeKnown) {
+            const auto [mn, mx] = std::minmax_element(heights.begin(), heights.end());
+            heightLow = *mn;
+            heightHigh = *mx;
+            heightRangeKnown = true;
+        }
+        lo = heightLow * heightScale; hi = heightHigh * heightScale;
     }
+    // Asked for several times a frame; generateMesh, which follows every
+    // change of the heights, forgets it.
+    mutable float heightLow = 0, heightHigh = 0;
+    mutable bool heightRangeKnown = false;
     // Rendered terrain triangles (generateMesh's splits, holes skipped)
     // over the squares touching [minX, maxX] x [minZ, maxZ].
     void appendTrianglesInRect(float minX, float minZ, float maxX, float maxZ,
@@ -773,6 +782,7 @@ public:
     Font* getFont() { return defaultFont; }
     Font* getFont(const char* name, int size);
     void addFont(Font* font);
+    unsigned fontRevision = 0; // changes with the fonts and their scale
     void setFontScale(float scale);
     void renderText(const char* text, float x, float y, const ColorF& color, float scale = 1.0f);
 

@@ -206,6 +206,37 @@ float eyeHeight(const ShapeBase& shape) {
     return dynamic_cast<const PlayerObject*>(&shape) ? boxHeight(shape) * 0.9f : 0.0f;
 }
 
+} // namespace
+
+static void rememberShape(const std::string& shapeFile);
+
+std::shared_ptr<const DTSLoadResult> decodedShape(const std::string& shapeFile) {
+    static std::vector<std::pair<std::string, std::shared_ptr<const DTSLoadResult>>> recent; // newest last
+    static bool filling = false;
+    if (shapeFile.empty() || !Engine::instance().filesys) return nullptr;
+    std::string key = shapeFile;
+    for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
+    for (size_t i = recent.size(); i-- > 0;) {
+        if (recent[i].first != key) continue;
+        std::rotate(recent.begin() + i, recent.begin() + i + 1, recent.end());
+        return recent.back().second;
+    }
+    const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
+    if (bytes.empty()) return nullptr;
+    auto shape = std::make_shared<const DTSLoadResult>(loadDTS(bytes.data(), bytes.size(), shapeFile.c_str()));
+    if (recent.size() >= 8) recent.erase(recent.begin());
+    recent.emplace_back(key, shape);
+    // Fill every table below now, not when play first asks for each.
+    if (!filling) {
+        filling = true;
+        rememberShape(shapeFile);
+        filling = false;
+    }
+    return shape;
+}
+
+namespace {
+
 // Bind-pose node transforms for image shapes, whose instances are not
 // controlled by the owning ShapeBase script threads.
 const std::unordered_map<std::string, TorqueMath::Matrix>* shapeNodes(const std::string& shapeFile) {
@@ -216,9 +247,8 @@ const std::unordered_map<std::string, TorqueMath::Matrix>* shapeNodes(const std:
     auto it = cache.find(key);
     if (it == cache.end()) {
         std::unordered_map<std::string, TorqueMath::Matrix> nodes;
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            const DTSLoadResult& shape = *decoded;
             for (size_t n = 0; n < shape.nodes.size() && n < shape.defaultTransforms.size(); ++n) {
                 std::string name = shape.nodes[n].name;
                 for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
@@ -239,9 +269,8 @@ bool shapeBounds(const std::string& shapeFile, float lo[3], float hi[3]) {
     auto it = cache.find(key);
     if (it == cache.end()) {
         std::array<float, 6> box{0, 0, 0, -1, -1, -1};
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            const DTSLoadResult& shape = *decoded;
             // The loader's frame has height in y and forward in z.
             if (shape.hasBounds)
                 box = {shape.boundsMin.x, shape.boundsMin.z, shape.boundsMin.y,
@@ -288,9 +317,8 @@ const DTSLoadResult* shapeData(const std::string& shapeFile) {
     auto it = cache.find(key);
     if (it == cache.end()) {
         DTSLoadResult shape;
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            shape = *decoded;
             // Pose evaluation needs only the hierarchy, bind transforms, and
             // sequence keys. Do not retain mesh/texture buffers per object
             // shape just because a script queried an eye or mount node.
@@ -344,9 +372,8 @@ const std::vector<SequenceInfo>& shapeSequences(const std::string& shapeFile) {
     auto it = cache.find(key);
     if (it == cache.end()) {
         std::vector<SequenceInfo> list;
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            const DTSLoadResult& shape = *decoded;
             for (const auto& a : shape.animations) list.push_back({a.name, a.duration, a.looping});
         }
         it = cache.emplace(key, std::move(list)).first;
@@ -365,9 +392,8 @@ const ShapeCollisionHullData* shapeCollisionData(const std::string& shapeFile) {
     auto it = cache.find(key);
     if (it == cache.end()) {
         ShapeCollisionHullData hull;
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            const DTSLoadResult& shape = *decoded;
             bool firstCollisionDetail=true;
             for (const auto& d : shape.collisionDetails) {
                 ShapeCollisionHull detailHull;
@@ -435,23 +461,12 @@ bool shapeCollisionNodePose(const ShapeBase& shape, int32_t nodeIndex, MatrixF& 
         bool valid=false;
     };
     static std::unordered_map<const ShapeBase*,CachedPose> poseCache;
-    static std::unordered_map<std::string,DTSShape> cache;
     const std::string shapeFile=objectShapeFile(shape);
     if (shapeFile.empty()) return false;
     std::string key=shapeFile;
     for (char& ch:key) ch=(char)std::tolower((unsigned char)ch);
-    auto found=cache.find(key);
-    if (found==cache.end()) {
-        DTSShape animation;
-        const auto bytes=Engine::instance().fs().read(("shapes/"+shapeFile).c_str());
-        if (bytes.empty()) return false;
-        const DTSLoadResult loaded=loadDTS(bytes.data(),bytes.size(),shapeFile.c_str());
-        animation.nodes=loaded.nodes;
-        animation.defaultLocalTransforms=loaded.defaultLocalTransforms;
-        animation.animations=loaded.animations;
-        found=cache.emplace(key,std::move(animation)).first;
-    }
-    if (found->second.defaultLocalTransforms.size()<found->second.nodes.size()) return false;
+    const DTSLoadResult* data=shapeData(shapeFile);
+    if (!data||data->defaultLocalTransforms.size()<data->nodes.size()) return false;
     CachedPose& cached=poseCache[&shape];
     std::array<int,ShapeBase::MaxScriptThreads> sequences{};
     std::array<float,ShapeBase::MaxScriptThreads> positions{};
@@ -466,7 +481,7 @@ bool shapeCollisionNodePose(const ShapeBase& shape, int32_t nodeIndex, MatrixF& 
         cached.shapeFile=key;
         cached.sequences=sequences;
         cached.positions=positions;
-        cached.nodes=dtsThreadsPose(found->second,threads);
+        cached.nodes=dtsThreadsPose(*data,threads);
         cached.valid=true;
     }
     if (nodeIndex>=(int32_t)cached.nodes.size()) return false;
@@ -509,9 +524,8 @@ bool shapeHasCollision(const std::string& shapeFile) {
     auto it = cache.find(key);
     if (it == cache.end()) {
         bool any = false;
-        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
-        if (!bytes.empty()) {
-            const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (const auto decoded = decodedShape(shapeFile)) {
+            const DTSLoadResult& shape = *decoded;
             any=!shape.collisionDetails.empty();
             for (const auto& d : shape.utilityDetails)
                 if (strncasecmp(d.name.c_str(), "LOS-", 4) == 0)
@@ -520,6 +534,16 @@ bool shapeHasCollision(const std::string& shapeFile) {
         it = cache.emplace(key, any).first;
     }
     return it->second;
+}
+
+static void rememberShape(const std::string& shapeFile) {
+    shapeNodes(shapeFile);
+    float lo[3], hi[3];
+    shapeBounds(shapeFile, lo, hi);
+    shapeData(shapeFile);
+    shapeSequences(shapeFile);
+    shapeCollisionData(shapeFile);
+    shapeHasCollision(shapeFile);
 }
 
 int ShapeBase::findSequence(const std::string& name) const {
@@ -1301,9 +1325,10 @@ void PlayerContacts::queue(PlayerObject& player) {
     const std::string self = player.handle();
     // Triggers in the working set: potentialEnterObject.
     triggersPotentialEnter(self, plo, phi);
-    for (auto& [name, object] : ScriptEngine::instance().objects) {
-        auto* shape = object ? dynamic_cast<ShapeBase*>(object->engine.get()) : nullptr;
-        if (!shape || shape == &player) continue;
+    const Point3F boxMin{plo[0], plo[1], plo[2]}, boxMax{phi[0], phi[1], phi[2]};
+    for (ScriptObject* object : ScriptEngine::instance().activeObjects) {
+        auto* shape = object->engine ? object->engine->asShape() : nullptr;
+        if (!shape || shape == &player || !SimContainer::mayTouch(object, boxMin, boxMax)) continue;
         auto* item = dynamic_cast<ItemObject*>(shape);
         auto* corpse = dynamic_cast<PlayerObject*>(shape);
         auto* vehicle = dynamic_cast<VehicleObject*>(shape);

@@ -81,6 +81,8 @@ inline Point3F normalizeSafe(const Point3F& a, const Point3F& fallback = {0, 0, 
 uint32_t typeMask(ScriptObject* object);
 // The object's world box; false when it has no extent (a point).
 bool worldBox(ScriptObject* object, Point3F& min, Point3F& max);
+// False when the object's boxes certainly stay clear of [min, max].
+bool mayTouch(ScriptObject* object, const Point3F& min, const Point3F& max);
 Point3F worldBoxCenter(ScriptObject* object);
 Point3F position(ScriptObject* object);
 

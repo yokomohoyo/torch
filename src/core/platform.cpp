@@ -494,6 +494,7 @@ static void applyGammaPass(int width, int height, float gamma) {
 }
 
 void Platform::swapBuffers() {
+    GLS::drawState = {};
     int winPxW = 0, winPxH = 0;
     if (impl->window) SDL_GetWindowSizeInPixels(impl->window, &winPxW, &winPxH);
     // The web player mirrors the canvas only: it ends here, before the dev panel.

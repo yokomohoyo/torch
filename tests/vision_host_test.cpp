@@ -37,7 +37,7 @@ static int connectTo(uint16_t port) {
 static std::string get(uint16_t port, const std::string& path, const char* method = "GET") {
     int fd = connectTo(port);
     if (fd < 0) return "";
-    std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: x\r\n\r\n";
+    std::string req = std::string(method) + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     (void)!write(fd, req.data(), req.size());
     std::string out; char buf[4096]; ssize_t r;
     while ((r = read(fd, buf, sizeof buf)) > 0) out.append(buf, (size_t)r);
@@ -123,7 +123,7 @@ int main() {
     host.publish("torch", "a", "chat", "{\"kind\":\"chat\",\"text\":\"he said \\\"gg\\\"\"}");
 
     int sse = connectTo(port);
-    std::string req = "GET /events HTTP/1.1\r\nHost: x\r\n\r\n";
+    std::string req = "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
     (void)!write(sse, req.data(), req.size());
     std::string got = readFor(sse, 1500, "gg");
     CHECK(got.find("text/event-stream") != std::string::npos);
@@ -198,6 +198,18 @@ int main() {
         CHECK(readFor(upgrade("/ws/play?token=nope", origin), 1500, "401").find("401") != std::string::npos);
         CHECK(readFor(upgrade("/ws/play?token=s3cret", "http://evil.example"), 1500, "403").find("403") != std::string::npos);
         CHECK(readFor(upgrade("/ws/play?token=s3cret", ""), 1500, "403").find("403") != std::string::npos);
+        // A site whose own name points at this computer: its pages match their
+        // Host, but the name is not ours.
+        auto asHost = [&](const std::string& name) {
+            int fd = connectTo(port);
+            const std::string rq = "GET /ws/play?token=nope HTTP/1.1\r\nHost: " + name +
+                "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://" + name + "\r\n\r\n";
+            (void)!write(fd, rq.data(), rq.size());
+            return fd;
+        };
+        CHECK(readFor(asHost("evil.example:" + std::to_string(port)), 1500, "403").find("403") != std::string::npos);
+        CHECK(readFor(asHost("localhost:" + std::to_string(port)), 1500, "401").find("401") != std::string::npos);
         // The game watch and play routes retain separate upgrade handlers.
         int controlFd = upgrade("/ws/control?token=s3cret", origin);
         CHECK(readFor(controlFd, 1500, "401").find("401") != std::string::npos);

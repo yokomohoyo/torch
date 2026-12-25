@@ -646,11 +646,11 @@ void DemoParser::readConnectionProtocol(BitStream& bs) {
 std::vector<PathManagerEntry> DemoParser::readPathManager(BitStream& bs) {
     std::vector<PathManagerEntry> entries;
     int entryCount = (int)bs.readU32();
-    for (int i = 0; i < entryCount; i++) {
+    for (int i = 0; i < entryCount && !bs.isError(); i++) {
         PathManagerEntry e;
         e.entryId = bs.readU32();
         int recCount = (int)bs.readU32();
-        for (int j = 0; j < recCount; j++) {
+        for (int j = 0; j < recCount && !bs.isError(); j++) {
             PathManagerRecord r;
             r.field0 = bs.readU32();
             r.field1 = bs.readU32();
@@ -704,11 +704,27 @@ void DemoParser::applyTarget(GhostEntry& ghost) const {
 }
 
 void DemoParser::targetChanged(int targetId) {
+    if (targetId >= 0 && targetId < (int)changedTargets_.size()) changedTargets_.set((size_t)targetId);
+    syncTargetPlayer(targetId);
+}
+
+// Once for all of a packet's target events: every one of them could mean a
+// search through all ghosts. Ghosts take a target only in the packet's ghost
+// section, which comes after the events.
+void DemoParser::applyChangedTargets() {
+    if (changedTargets_.none() && freedTargets_.none()) return;
     for (int index : ghostTracker.getAllIndices()) {
         GhostEntry* ghost = ghostTracker.getMutableGhost(index);
-        if (ghost && ghost->targetId == targetId) applyTarget(*ghost);
+        if (!ghost || ghost->targetId < 0 || ghost->targetId >= (int)changedTargets_.size()) continue;
+        const size_t id = (size_t)ghost->targetId;
+        // GameBase::onTargetInfoChanged: a ghost on a freed slot drops it,
+        // so the slot's next holder never shows on it.
+        if (freedTargets_[id]) ghost->targetId = -1;
+        else if (!changedTargets_[id]) continue;
+        applyTarget(*ghost);
     }
-    syncTargetPlayer(targetId);
+    changedTargets_.reset();
+    freedTargets_.reset();
 }
 
 static std::optional<int> rosterNumber(std::string_view text) {
@@ -1653,6 +1669,9 @@ void DemoParser::beginLiveStream(uint32_t sequence) {
     if (decompressed) free(decompressed);
     decompressed = nullptr;
     decompressedSize = 0;
+    liveCapacity_ = 0;
+    changedTargets_.reset();
+    freedTargets_.reset();
     header = {};
     initialBlock = {};
     ibGhostTracker.clear();
@@ -1687,9 +1706,20 @@ void DemoParser::beginLiveStream(uint32_t sequence) {
 
 void DemoParser::appendLiveBlock(int type, const uint8_t* data, size_t size) {
     if (!live_ || size > 0xfff) return;
-    uint8_t* grown = (uint8_t*)realloc(decompressed, decompressedSize + 2 + size);
-    if (!grown) return;
-    decompressed = grown;
+    // A live match is never rewound, so what has been read can go.
+    if (blockStreamOffset >= 256 * 1024 && (size_t)blockStreamOffset >= decompressedSize / 2) {
+        decompressedSize -= (size_t)blockStreamOffset;
+        memmove(decompressed, decompressed + blockStreamOffset, decompressedSize);
+        blockStreamOffset = 0;
+    }
+    const size_t needed = decompressedSize + 2 + size;
+    if (!decompressed || needed > liveCapacity_) {
+        const size_t capacity = std::max(needed, std::max<size_t>(64 * 1024, decompressed ? liveCapacity_ * 2 : 0));
+        uint8_t* grown = (uint8_t*)realloc(decompressed, capacity);
+        if (!grown) return;
+        decompressed = grown;
+        liveCapacity_ = capacity;
+    }
     const int header16 = (type << 12) | (int)size;
     decompressed[decompressedSize] = (uint8_t)(header16 & 0xff);
     decompressed[decompressedSize + 1] = (uint8_t)(header16 >> 8);
@@ -1815,15 +1845,27 @@ void DemoParser::handleHudRemoteCommand(const std::string& funcName,
     const size_t count = args.size() - (includesFunction ? 1 : 0);
     auto has = [&](size_t required) { return count >= required; };
     auto number = [&](size_t index) { return atoi(arg(index).c_str()); };
+    // The start block has room for 64 slots; a server can name any number.
+    if (name.rfind("setweaponshud", 0) == 0 || name.rfind("setinventoryhud", 0) == 0) {
+        const bool perSlot = name.ends_with("item") || name.ends_with("ammo") || name.ends_with("amount") ||
+            name == "setweaponshudbitmap" || name == "setinventoryhudbitmap";
+        if (perSlot && (number(0) < 0 || number(0) >= 64)) return;
+    }
     if (name == "setweaponshuditem" && has(3)) {
         const int slot = number(0);
         if (number(2) != 0) {
-            if (!weaponsHud_.slots.count(slot)) weaponsHud_.slotOrder.push_back(slot);
+            bool reordered = !weaponsHud_.slots.count(slot);
+            if (reordered) weaponsHud_.slotOrder.push_back(slot);
             weaponsHud_.slots[slot] = number(1);
             if (has(4)) {
                 const int inventorySlot = number(3);
-                if (inventorySlot >= 0) weaponsHud_.inventorySlots[slot] = inventorySlot;
+                if (inventorySlot >= 0) {
+                    const auto [place, added] = weaponsHud_.inventorySlots.try_emplace(slot, inventorySlot);
+                    if (added || place->second != inventorySlot) reordered = true;
+                    place->second = inventorySlot;
+                }
             }
+            if (!reordered) return;
             std::unordered_map<int, size_t> arrivalOrder;
             for (size_t i = 0; i < weaponsHud_.slotOrder.size(); ++i)
                 arrivalOrder[weaponsHud_.slotOrder[i]] = i;
@@ -2118,10 +2160,10 @@ void DemoParser::scanMissionChanges() {
                 (d[j+2] == 'i' || d[j+2] == 'I') &&
                 (d[j+3] == 's' || d[j+3] == 'S')) {
                 int start = (int)j;
-                while (start > 0 && d[start-1] != 0 &&
-                       d[start-1] >= 0x20) start--;
+                // Mission paths are short: the walk back ends somewhere.
+                while (start > 0 && j - start < 252 && d[start-1] >= 0x20) start--;
                 std::string name((const char*)d + start, j + 4 - start);
-                if (isMissionPath(name)) {
+                if (missionChanges_.size() < 4096 && isMissionPath(name)) {
                     const std::string mapName = extractMapName(name);
                     if (missionChanges_.empty() ||
                         !sameMissionName(mapName, missionChanges_.back().second))
@@ -2439,6 +2481,7 @@ void DemoParser::readEvents(BitStream& bs, std::vector<NetEventInfo>& outEvents,
         outEvents.push_back(ev);
         more = bs.readFlag();
     }
+    applyChangedTargets();
 }
 
 // Decodes one event payload. applyEffects is false for demo start-block
@@ -2678,14 +2721,7 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         targets_.erase(ev.targetId);
         // TargetInfo::clear.
         targetVisible_[(ev.targetId >> 5) & 15] &= ~(1u << (ev.targetId & 31));
-        // GameBase::onTargetInfoChanged: a ghost on the freed slot drops it,
-        // so the slot's next holder never shows on it.
-        for (int index : ghostTracker.getAllIndices()) {
-            GhostEntry* ghost = ghostTracker.getMutableGhost(index);
-            if (!ghost || ghost->targetId != ev.targetId) continue;
-            ghost->targetId = -1;
-            applyTarget(*ghost);
-        }
+        freedTargets_.set((size_t)(ev.targetId & 511));
         syncTargetPlayer(ev.targetId);
     } else if (ev.classId == T2Demo::NetEventClassFirst + 10) { // RemoveClientTargetTypeEvent
         ev.removeClientTargetType = (int)bs.readRangedU32(0, 3);
@@ -4299,7 +4335,9 @@ bool DemoParser::applyProtocolHeader(const DnetHeader& dnet, bool& dispatchData)
     uint32_t shift = (seq - lastSeqRecvd) & 0x1f;
     recvAckMask <<= shift;
     if (dnet.packetType == 0) recvAckMask |= 1;
-    for (uint32_t ackSeq = highestAckedSeq + 1; ackSeq <= highestAck; ++ackSeq) {
+    // Counted by difference: the numbers wrap (a recording can start at the end).
+    for (uint32_t left = highestAck - highestAckedSeq; left > 0; --left) {
+        const uint32_t ackSeq = highestAck - left + 1;
         if (dnet.ackMask & (1u << ((highestAck - ackSeq) & 0x1f))) {
             lastRecvAckAck = lastSeqRecvdAtSend[ackSeq & 0x1f];
             connectionEstablished = true;

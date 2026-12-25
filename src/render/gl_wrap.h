@@ -88,13 +88,48 @@ void pixelStorei(GLenum pname, GLint v);
 // ---- the wrappers (real calls first, then the recorder) ---------------------
 // glew defines most of these as macros that expand to function pointers, so the
 // real call is spelled once here, before the names are redirected below.
-inline void GLS_glEnable(GLenum c) { glEnable(c); if (GLS::on) GLS::enable(c, true); }
-inline void GLS_glDisable(GLenum c) { glDisable(c); if (GLS::on) GLS::enable(c, false); }
-inline void GLS_glBlendFunc(GLenum s, GLenum d) { glBlendFunc(s, d); if (GLS::on) GLS::blendFunc(s, d); }
-inline void GLS_glBlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) { glBlendFuncSeparate(a, b, c, d); if (GLS::on) GLS::blendFuncSeparate(a, b, c, d); }
+// The state text and sprites save and restore around every draw, so that it does
+// not have to be asked of the driver each time. -1: not known, ask. Everything
+// that sets it goes through the wrappers below; Platform::swapBuffers forgets
+// it, so that a mistake could not outlast a frame.
+namespace GLS {
+struct DrawState {
+    int depthTest = -1, blend = -1, cullFace = -1, depthMask = -1;
+    int srcRGB = -1, dstRGB = -1, srcAlpha = -1, dstAlpha = -1;
+    int* capability(GLenum c) {
+        return c == GL_DEPTH_TEST ? &depthTest : c == GL_BLEND ? &blend : c == GL_CULL_FACE ? &cullFace : nullptr;
+    }
+    int* factor(GLenum p) {
+        return p == GL_BLEND_SRC_RGB ? &srcRGB : p == GL_BLEND_DST_RGB ? &dstRGB
+             : p == GL_BLEND_SRC_ALPHA ? &srcAlpha : p == GL_BLEND_DST_ALPHA ? &dstAlpha : nullptr;
+    }
+};
+inline DrawState drawState;
+}  // namespace GLS
+inline GLboolean GLS_glIsEnabled(GLenum c) {
+    int* known = GLS::drawState.capability(c);
+    if (!known) return glIsEnabled(c);
+    if (*known < 0) *known = glIsEnabled(c) ? 1 : 0;
+    return *known ? GL_TRUE : GL_FALSE;
+}
+inline void GLS_glGetBooleanv(GLenum p, GLboolean* v) {
+    if (p != GL_DEPTH_WRITEMASK) return glGetBooleanv(p, v);
+    if (GLS::drawState.depthMask < 0) { glGetBooleanv(p, v); GLS::drawState.depthMask = *v ? 1 : 0; }
+    *v = GLS::drawState.depthMask ? GL_TRUE : GL_FALSE;
+}
+inline void GLS_glGetIntegerv(GLenum p, GLint* v) {
+    int* known = GLS::drawState.factor(p);
+    if (!known) return glGetIntegerv(p, v);
+    if (*known < 0) { glGetIntegerv(p, v); *known = *v; }
+    *v = *known;
+}
+inline void GLS_glEnable(GLenum c) { glEnable(c); if (int* s = GLS::drawState.capability(c)) *s = 1; if (GLS::on) GLS::enable(c, true); }
+inline void GLS_glDisable(GLenum c) { glDisable(c); if (int* s = GLS::drawState.capability(c)) *s = 0; if (GLS::on) GLS::enable(c, false); }
+inline void GLS_glBlendFunc(GLenum s, GLenum d) { glBlendFunc(s, d); auto& k = GLS::drawState; k.srcRGB = k.srcAlpha = (int)s; k.dstRGB = k.dstAlpha = (int)d; if (GLS::on) GLS::blendFunc(s, d); }
+inline void GLS_glBlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) { glBlendFuncSeparate(a, b, c, d); auto& k = GLS::drawState; k.srcRGB = (int)a; k.dstRGB = (int)b; k.srcAlpha = (int)c; k.dstAlpha = (int)d; if (GLS::on) GLS::blendFuncSeparate(a, b, c, d); }
 inline void GLS_glBlendEquationSeparate(GLenum a, GLenum b) { glBlendEquationSeparate(a, b); if (GLS::on) GLS::blendEquationSeparate(a, b); }
 inline void GLS_glDepthFunc(GLenum f) { glDepthFunc(f); if (GLS::on) GLS::depthFunc(f); }
-inline void GLS_glDepthMask(GLboolean m) { glDepthMask(m); if (GLS::on) GLS::depthMask(m); }
+inline void GLS_glDepthMask(GLboolean m) { glDepthMask(m); GLS::drawState.depthMask = m ? 1 : 0; if (GLS::on) GLS::depthMask(m); }
 inline void GLS_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) { glColorMask(r, g, b, a); if (GLS::on) GLS::colorMask(r, g, b, a); }
 inline void GLS_glCullFace(GLenum m) { glCullFace(m); if (GLS::on) GLS::cullFace(m); }
 inline void GLS_glFrontFace(GLenum m) { glFrontFace(m); if (GLS::on) GLS::frontFace(m); }
@@ -187,6 +222,12 @@ inline void GLS_glUniformMatrix4fv(GLint l, GLsizei n, GLboolean tr, const GLflo
 inline void GLS_glPixelStorei(GLenum p, GLint v) { glPixelStorei(p, v); if (GLS::on) GLS::pixelStorei(p, v); }
 
 // Redirect the names: from here on every call in torch goes through the wrappers.
+#undef glIsEnabled
+#define glIsEnabled GLS_glIsEnabled
+#undef glGetBooleanv
+#define glGetBooleanv GLS_glGetBooleanv
+#undef glGetIntegerv
+#define glGetIntegerv GLS_glGetIntegerv
 #undef glEnable
 #define glEnable GLS_glEnable
 #undef glDisable

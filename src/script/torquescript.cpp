@@ -113,7 +113,7 @@ struct TorqueScript::Impl {
     const char* srcEnd{};
     int srcLine = 1;
     int srcCol = 1;
-    std::vector<TSToken> tokens;
+    TSTokens tokens;
     size_t tokenPos = 0;
     std::string currentFile;
     std::string dbgSource; // last tokenized source (for parse-error context)
@@ -873,6 +873,7 @@ VMValue TorqueScript::registerNewObject(ScriptObject* obj, ScriptObject* enclosi
             obj->internals["parent"] = VMValue(engine.objectKey(enclosing));
     } else if (enclosing) {
         obj->internals["parent"] = VMValue(engine.nameOrId(engine.objectKey(enclosing)));
+        engine.declaredChildren[engine.objectId(enclosing)].push_back(engine.objectId(obj));
     } else if (ScriptObject* instant = engine.findObject(getGlobal("$instantGroup").toString().c_str());
                instant && engine.isSimGroup(instant)) {
         engine.addToSet(instant, obj);
@@ -884,9 +885,10 @@ VMValue TorqueScript::registerNewObject(ScriptObject* obj, ScriptObject* enclosi
         impl->globals[obj->name] = VMValue(obj->name);
         impl->globalIndex.emplace(toLower(obj->name), obj->name);
     }
+    const int id = engine.objectId(obj);
     engine.objectAdded(obj);
-    // new returns the SimObject id.
-    return VMValue(engine.objectId(obj));
+    // new returns the SimObject id; 0 when its own onAdd deleted it.
+    return VMValue(engine.objectById(id) == obj ? id : 0);
 }
 
 VMValue TorqueScript::Impl::parseDatablock() {
@@ -2512,7 +2514,7 @@ VMValue TorqueScript::executeNested(const std::string& source, const std::string
     struct StateGuard {
         Impl* impl;
         std::string savedFile;
-        std::vector<TSToken> savedTokens;
+        TSTokens savedTokens;
         size_t savedPos;
         bool savedRunning;
         VMValue savedReturnValue;
@@ -2845,7 +2847,7 @@ std::vector<int> TorqueScript::breakLines(const std::string& file) {
         data.assign(std::istreambuf_iterator<char>(host), {});
     }
     // Tokenize without disturbing a paused execution's token stream.
-    std::vector<TSToken> savedTokens = std::move(impl->tokens);
+    TSTokens savedTokens = std::move(impl->tokens);
     const size_t savedPos = impl->tokenPos;
     const int savedLine = impl->srcLine, savedBase = impl->srcLineBase, savedCol = impl->srcCol;
     const char* savedPtr = impl->srcPtr;
@@ -2853,7 +2855,7 @@ std::vector<int> TorqueScript::breakLines(const std::string& file) {
     std::string savedSource = std::move(impl->dbgSource);
     const std::string source((const char*)data.data(), data.size());
     impl->tokenize(source);
-    const std::vector<TSToken> tokens = std::move(impl->tokens);
+    const TSTokens tokens = std::move(impl->tokens);
     impl->tokens = std::move(savedTokens);
     impl->tokenPos = savedPos;
     impl->srcLine = savedLine; impl->srcLineBase = savedBase; impl->srcCol = savedCol;
@@ -3079,7 +3081,7 @@ VMValue TorqueScript::callFunction(const std::string& name, const std::vector<VM
     const TSFunc& func = selected ? *selected : it->second;
 
     // Save outer parsing state (a function call must not destroy the caller's token stream)
-    std::vector<TSToken> savedTokens = std::move(impl->tokens);
+    TSTokens savedTokens = std::move(impl->tokens);
     size_t savedPos = impl->tokenPos;
     bool savedRunning = impl->running;
     bool savedReturning = impl->returning;
@@ -3135,28 +3137,50 @@ VMValue TorqueScript::callFunction(const std::string& name, const std::vector<VM
         Console::instance().printf(LogLevel::Debug, "TS: calling DSO function '%s' (%zu args)", name.c_str(), args.size());
         auto& engine = ScriptEngine::instance();
         // Find the DSO file containing this function
+        // Running it can load or unload files, so the search ends first.
+        const size_t separator = name.rfind("::");
+        DSOFile* file = nullptr;
+        uint32_t startIp = 0;
         for (auto* dso : engine.vm()->loadedScripts()) {
             auto fit = dso->funcMap.find(name);
             if (fit != dso->funcMap.end()) {
-                result = engine.vm()->execute(dso, fit->second->startIp, args);
+                file = dso;
+                startIp = fit->second->startIp;
                 break;
             }
-            const size_t separator = name.rfind("::");
             if (separator == std::string::npos) continue;
-            const std::string namespaceName = name.substr(0, separator);
-            const std::string functionName = name.substr(separator + 2);
             for (auto& dsoFunction : dso->functions) {
-                if (dsoFunction.ns == namespaceName && dsoFunction.name == functionName) {
-                    result = engine.vm()->execute(dso, dsoFunction.startIp, args);
+                if (name.compare(0, separator, dsoFunction.ns) == 0 &&
+                    name.compare(separator + 2, std::string::npos, dsoFunction.name) == 0) {
+                    file = dso;
+                    startIp = dsoFunction.startIp;
                     break;
                 }
             }
-            if (result.type != VMValue::None) break;
+            if (file) break;
         }
+        if (file) result = engine.vm()->execute(file, startIp, args);
     } else if (!func.body.empty()) {
         impl->currentFile = func.filename;
         Console::instance().printf(LogLevel::Debug, "TS: calling function '%s' (%s, %zu bytes body)", name.c_str(), func.filename.c_str(), func.body.size());
-        impl->tokenize(func.body, func.line);
+        // Held here: the function can be declared again while it runs.
+        std::shared_ptr<const TSCompiledBody> compiled = func.compiled;
+        if (compiled) {
+            impl->tokens = compiled->tokens;
+            impl->tokenPos = 0;
+            impl->dbgSource = compiled->source;
+            impl->srcLineBase = impl->srcLine = func.line;
+        } else {
+            const bool hadError = impl->errorOccurred;
+            impl->errorOccurred = false;
+            auto fresh = std::make_shared<TSCompiledBody>();
+            fresh->source = func.body;
+            impl->tokenize(fresh->source, func.line);
+            fresh->tokens = impl->tokens;
+            compiled = fresh;
+            if (!impl->errorOccurred) func.compiled = compiled; // else say so on every call
+            impl->errorOccurred = impl->errorOccurred || hadError;
+        }
         const size_t scope = name.rfind("::");
         RemoteDebug::pushFrame(func.filename, scope == std::string::npos ? name : name.substr(scope + 2),
                                &impl->locals.top(), false);

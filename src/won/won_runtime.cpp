@@ -125,7 +125,14 @@ void WonRuntime::runAsync(std::function<LoginOutcome()> job) {
         haveResult_ = false;
     }
     worker_ = std::thread([this, job = std::move(job)] {
-        LoginOutcome o = job();
+        LoginOutcome o;
+        try {
+            o = job();
+        } catch (const std::exception& e) { // a bad reply must not end the game
+            o = {};
+            o.error = e.what();
+            o.code = "WS_TimedOut";
+        }
         std::lock_guard<std::mutex> lock(mu_);
         outcome_ = std::move(o);
         running_ = false;
