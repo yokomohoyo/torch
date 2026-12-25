@@ -1013,17 +1013,17 @@ void Connection::update() {
                                 impl->nativeMissionCrc = event.missionCrc;
                             }
                               if (event.hasDatablock) {
-                                 impl->nativeDatablocks[event.datablockObject] = event.datablockData;
-                                 if (!event.datablockData.shapeFile.empty())
+                                 impl->nativeDatablocks[event.datablockObject] = *event.datablockData;
+                                 if (!event.datablockData->shapeFile.empty())
                                     impl->nativeDatablockShapes[event.datablockObject] =
-                                        event.datablockData.shapeFile;
+                                        event.datablockData->shapeFile;
                                 if (datablockCb)
                                     datablockCb(event.datablockObject,
                                                 event.datablockClass,
                                                 event.datablockIndex,
                                                 event.datablockTotal,
                                                 event.datablockClassName,
-                                                event.datablockData);
+                                                *event.datablockData);
                             }
                             if (event.hasGhostingMessage) {
                                 if (event.ghostMessage == 3 || event.ghostMessage == 2) {

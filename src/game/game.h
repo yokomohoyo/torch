@@ -23,6 +23,7 @@
 #include <limits>
 #include <algorithm>
 #include <string>
+#include "sim/net_string_table.h"
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
@@ -1050,6 +1051,7 @@ public:
 
     uint32_t moveSeq = 0;
     void dispatchClientCommand(const std::vector<std::string>& raw, const std::vector<bool>& tagged);
+    NetStrings::RemoteStrings serverStrings{640}; // the tagged texts servers sent
     // Sees every server command the client receives (name, tag, template,
     // arguments..., tags expanded) before the scripts do. Vision's feed listens here.
     void setCommandTap(std::function<void(const std::vector<std::string>&)> tap) { commandTap = std::move(tap); }

@@ -8,6 +8,7 @@
 #include "core/engine.h"
 #include "fs/file_system.h"
 #include "fs/vl2_archive.h"
+#include "render/renderer.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "sim/nav_graph.h"
@@ -24,8 +25,18 @@
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using namespace NavMath;
+
+// The parts of a graph file, for changing them.
+struct OpenGraph : NavigationGraph {
+    using NavigationGraph::mEdgeInfoList;
+    using NavigationGraph::mNodeInfoList;
+    using NavigationGraph::mNodeVolumes;
+    using NavigationGraph::mTerrainInfo;
+    using NavigationGraph::partOutOfRange;
+};
 
 int main() {
     LOSHashTable emptyLos;
@@ -133,6 +144,42 @@ int main() {
     assert(NavigationGraph::sTotalEdgeCount > gNavGraph->numNodes());
     assert(gNavGraph->validLOSXref());
     assert(gNavGraph->numSpawns() > 0);   // the .spn loaded into the NAV graph
+    {
+        // A file whose numbers point outside its own tables is refused.
+        std::vector<uint8_t> bytes;
+        assert(fs->readFile("terrains/BeggarsRun.nav", bytes));
+        NavigationGraph* const current = gNavGraph; // a new graph takes its place
+        auto refuses = [&](auto change) {
+            OpenGraph graph;
+            assert(graph.load(bytes) && !graph.partOutOfRange());
+            change(graph);
+            return graph.partOutOfRange() != nullptr;
+        };
+        assert(refuses([](OpenGraph& g) { g.mEdgeInfoList[0].to[1].dest = -2; }));
+        assert(refuses([](OpenGraph& g) { g.mEdgeInfoList[0].to[0].dest = (int32_t)g.mNodeInfoList.size(); }));
+        assert(refuses([](OpenGraph& g) { g.mTerrainInfo.consolidated[0].x = 30000; }));
+        assert(refuses([](OpenGraph& g) { g.mTerrainInfo.consolidated[0].level = 14; }));
+        assert(refuses([](OpenGraph& g) { g.mNodeVolumes[0].mPlaneIndex = 1 << 28; }));
+        // The same through load(): the first edge's first destination.
+        const size_t edges = 5 * 4 + 3 * 4 + 4; // header, empty spawn list, count
+        const int32_t outside = -2;
+        std::memcpy(bytes.data() + edges + 8, &outside, 4);
+        OpenGraph damaged;
+        assert(!damaged.load(bytes) && damaged.mEdgeInfoList.empty() && !damaged.mTerrainInfo.haveGraph);
+        gNavGraph = current;
+    }
+    {
+        // A .bm8 with fewer pixels than its size promises is refused.
+        std::vector<uint8_t> bm8(20 + 1032 + 16 * 16);
+        const uint32_t header[5] = {16 * 16, 16, 16, 1, 0};
+        std::memcpy(bm8.data(), header, sizeof header);
+        std::vector<uint8_t> pixels;
+        int32_t width = 0, height = 0;
+        assert(Texture::decodeBM8(bm8.data(), bm8.size(), pixels, width, height) && pixels.size() == 16 * 16 * 4);
+        const uint32_t claimed = 4096;
+        std::memcpy(bm8.data() + 4, &claimed, 4);
+        assert(!Texture::decodeBM8(bm8.data(), bm8.size(), pixels, width, height));
+    }
     // Two far-apart nodes of the largest island.
     GraphNode* from = nullptr;
     GraphNode* to = nullptr;

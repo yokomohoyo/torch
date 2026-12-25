@@ -706,7 +706,7 @@ int main() {
         assert(ok == (batchIndex == 0));
         if (ok)
             assert(events.size() == 1 && events[0].hasDatablock && events[0].datablockObject == 848 &&
-                   events[0].datablockData.shapeFile == "shapes/native.dts");
+                   events[0].datablockData->shapeFile == "shapes/native.dts");
     }
     V12BitWriter mixedEventsWriter;
     mixedEventsWriter.writeFlag(false);

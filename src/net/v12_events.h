@@ -3,6 +3,7 @@
 #include "net/v12_bitstream.h"
 #include "net/v12_datablocks.h"
 #include "net/v12_ghosts.h"
+#include <memory>
 #include <optional>
 
 #include <cstdint>
@@ -45,7 +46,7 @@ struct ServerEvent {
     uint16_t datablockIndex = 0;
     uint16_t datablockTotal = 0;
     std::string datablockClassName;
-    DecodedDataBlock datablockData;
+    std::shared_ptr<DecodedDataBlock> datablockData; // set with hasDatablock
     bool hasGhostAlways = false;
     uint16_t ghostAlwaysIndex = 0;
     uint8_t ghostAlwaysClass = 0;
@@ -158,11 +159,15 @@ private:
     std::unordered_map<uint16_t, std::string> values;
 };
 
+// A client's packet may hold this many events; no real one comes close.
+constexpr size_t MaxClientEvents = 256;
+// fromClient: the list comes from a client, so events only a server sends and
+// more than MaxClientEvents are refused.
 bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
                       std::vector<ServerEvent>& events,
                       const V12Vec3& compressionPoint = {},
                       bool includesVoiceClientId = true,
-                      uint32_t defaultVoiceClientId = 0);
+                      uint32_t defaultVoiceClientId = 0, bool fromClient = false);
 bool readServerPacketEvents(V12BitStream& stream, NetStringTable& strings,
                             std::vector<ServerEvent>& events,
                             ServerGameState* state = nullptr,

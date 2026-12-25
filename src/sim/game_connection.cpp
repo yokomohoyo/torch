@@ -56,7 +56,66 @@ Point3F gameBaseVelocity(const GameBase& object) {
     return {};
 }
 
-GhostPriority::Scope ghostScope(GameConnection& connection, std::string& cameraKey) {
+// The objects connections scope, gathered once for all of them.
+struct SceneList {
+    struct Entry {
+        ScriptObject* object;
+        NetObject* net;
+        SceneObject* scene; // null: not in the scene
+        ShapeBase* shape;   // null: not a shape
+        std::string key;
+        bool measured = false, hasBox = false, hasWorldBox = false;
+        Point3F lo{}, hi{};
+        uint32_t type = 0;
+
+        // The box and the type cost far more than the rest and are only
+        // worked out for objects something asks about.
+        void measure() {
+            if (measured) return;
+            measured = true;
+            float localLo[3], localHi[3];
+            hasBox = scene && scene->objectBox(localLo, localHi);
+            hasWorldBox = scene && SimContainer::worldBox(object, lo, hi);
+            type = SimContainer::typeMask(object);
+        }
+    };
+    std::vector<Entry> entries;
+    std::unordered_map<std::string, size_t> byKey;
+    ScriptObject* sky = nullptr;
+    uint64_t revision = 0;
+
+    void build() {
+        auto& engine = ScriptEngine::instance();
+        entries.clear();
+        byKey.clear();
+        sky = nullptr;
+        for (auto& [name, object] : engine.objects) {
+            if (!object) continue;
+            if (!sky && object->className == "Sky") sky = object;
+            auto* net = dynamic_cast<NetObject*>(object->engine.get());
+            if (!net) continue;
+            entries.push_back({object, net, dynamic_cast<SceneObject*>(net), dynamic_cast<ShapeBase*>(net),
+                               engine.objectKey(object)});
+        }
+        revision = engine.objectTreeRevision;
+    }
+    Entry* find(const std::string& key) {
+        if (byKey.empty())
+            for (size_t i = 0; i < entries.size(); ++i) byKey.emplace(entries[i].key, i);
+        const auto it = byKey.find(key);
+        return it == byKey.end() ? nullptr : &entries[it->second];
+    }
+};
+
+SceneList gScene;
+bool gSceneShared = false; // serverNetProcess is running: nothing moves between two connections
+
+SceneList& sceneList() {
+    if (!gSceneShared || gScene.revision != ScriptEngine::instance().objectTreeRevision) gScene.build();
+    return gScene;
+}
+
+GhostPriority::Scope ghostScope(GameConnection& connection, std::string& cameraKey, SceneList& scene) {
     GhostPriority::Scope scope;
     cameraKey = connection.controlObject();
     auto* camera = cameraKey.empty() ? nullptr : EngineObjects::get<ShapeBase>(cameraKey);
@@ -71,21 +130,15 @@ GhostPriority::Scope ghostScope(GameConnection& connection, std::string& cameraK
         scope.forward = {eye[1], eye[5], eye[9]};
         scope.cosFov = std::cos(camera->cameraFov * (float)M_PI / 360.0f);
     }
-    if (camera) {
-        auto& engine = ScriptEngine::instance();
-        for (auto& [name, object] : engine.objects)
-            if (object && object->className == "Sky") {
-                scope.visibleDistance = Fields::f32(object, "visibleDistance", 1000.0f);
-                break;
-            }
-    }
+    if (camera && scene.sky) scope.visibleDistance = Fields::f32(scene.sky, "visibleDistance", 1000.0f);
     return scope;
 }
 
 float ghostUpdatePriority(const GhostInfo& ghost,
-                          const GhostPriority::Scope& scope, const std::string& cameraKey) {
+                          const GhostPriority::Scope& scope, const std::string& cameraKey, SceneList& scene) {
     if (ghost.flags & GhostInfo::KillGhost) return 10000.0f;
-    NetObject* net = netObjectFor(ghost.object);
+    SceneList::Entry* entry = scene.find(ghost.object);
+    NetObject* net = entry ? entry->net : netObjectFor(ghost.object);
     if (!net) return ghost.updateSkipCount * 0.1f;
     auto* base = dynamic_cast<GameBase*>(net);
     if (!base) return ghost.updateSkipCount * 0.1f;
@@ -93,10 +146,12 @@ float ghostUpdatePriority(const GhostInfo& ghost,
         return 9.9f;
 
     Point3F center{base->transform[3], base->transform[7], base->transform[11]};
+    if (entry) entry->measure();
     Point3F lo, hi;
-    if (base->script && SimContainer::worldBox(base->script, lo, hi))
-        center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
-    const uint32_t type = base->script ? SimContainer::typeMask(base->script) : 0;
+    const bool boxed = entry ? entry->hasWorldBox : base->script && SimContainer::worldBox(base->script, lo, hi);
+    if (entry) lo = entry->lo, hi = entry->hi;
+    if (boxed) center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    const uint32_t type = entry ? entry->type : base->script ? SimContainer::typeMask(base->script) : 0;
     GhostPriority::Interest interest;
     interest.player = (type & SimContainer::PlayerObjectType) != 0;
     interest.projectile = (type & SimContainer::ProjectileObjectType) != 0;
@@ -901,12 +956,17 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
     stream.setStringBuffer(true);
     std::vector<V12::ServerEvent> events;
     const uint32_t clientId = script ? (uint32_t)ScriptEngine::instance().objectId(script) : 0;
-    if (!V12::readServerEvents(stream, remoteStrings, events, {}, false, clientId)) return;
+    if (!V12::readServerEvents(stream, remoteStrings, events, {}, false, clientId, true)) return;
     auto* ts = ScriptEngine::instance().ts();
     if (!ts) return;
+    const double now = Timer::now();
+    // A command can delete the client that sent it.
+    const std::shared_ptr<EngineObject> alive = script ? script->engine : nullptr;
     for (const auto& event : events) {
+        if (event.hasVoiceStream && !acceptVoice(event.voiceEndOfStream, now)) continue;
         if (event.hasVoiceStream && event.voiceCodec == 3 && event.voiceFrames.size() <= 6) {
             if (voiceEncodingLevel == event.voiceCodec) {
+                const auto shared = std::make_shared<const V12::ServerEvent>(event);
                 for (GameConnection* listener : gVoiceConnections) {
                     if (!listener || !listener->isServer || listener == this) continue;
                     const bool active = listener->listeningTo[voiceId];
@@ -916,8 +976,8 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
                         auto relay = std::make_shared<NetEventOut>();
                         relay->guarantee = NetEventOut::Unguaranteed;
                         relay->classIndex = 21;
-                        const auto copy = event;
-                        relay->pack = [copy](TorqueBitWriter& out) {
+                        relay->pack = [shared](TorqueBitWriter& out) {
+                            const V12::ServerEvent& copy = *shared;
                             out.writeInt(copy.voiceSequence, 7);
                             out.writeInt(copy.voiceCodec, 2);
                             out.writeInt(copy.voiceStream, 2);
@@ -944,13 +1004,15 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
         }
         if (event.classId != RemoteCommand || event.rawArguments.empty()) continue;
         // RemoteCommandEvent::process on the server: serverCmd<name>(%client, ...).
-        std::vector<std::string> args = RemoteCommand::scriptArguments(event.rawArguments, event.taggedArguments);
+        std::vector<std::string> args = RemoteCommand::scriptArguments(event.rawArguments, event.taggedArguments, commandStrings);
         std::vector<VMValue> callArgs{VMValue(std::to_string(ScriptEngine::instance().objectId(script)))};
         for (size_t i = 1; i < args.size(); ++i) callArgs.emplace_back(args[i]);
         std::string function = "serverCmd" + args[0];
         if (function.size() > 9)
             function[9] = (char)std::toupper((unsigned char)function[9]);
         if (ts->isFunction(function)) ts->callFunction(function, callArgs);
+        commandStrings.trim();
+        if (!ScriptEngine::instance().findObject(std::to_string(clientId).c_str())) return;
     }
 }
 
@@ -1019,7 +1081,7 @@ void GameConnection::activateGhosting() {
     std::sort(always.begin(), always.end(), [](const std::string& a, const std::string& b) {
         return std::atoi(a.c_str()) < std::atoi(b.c_str());
     });
-    ghosts.assign(1024, {});
+    clearGhosts();
     scoping = true;
     // The ghost-always objects take the top indices, in set order.
     const size_t count = std::min<size_t>(always.size(), 1024);
@@ -1029,6 +1091,7 @@ void GameConnection::activateGhosting() {
         GhostInfo& ghost = ghosts[index];
         ghost.object = always[j];
         ghost.index = index;
+        ghostOf[ghost.object] = index;
         ghost.flags = GhostInfo::InScope | GhostInfo::ScopeAlways | GhostInfo::ScopedEvent;
         ghost.updateMask = 0;
     }
@@ -1055,7 +1118,7 @@ void GameConnection::resetGhosting() {
     scoping = false;
     postGhostingMessage(*this, EndGhosting, ghostingSequence, 0);
     ++ghostingSequence;
-    ghosts.assign(1024, {});
+    clearGhosts();
     ghostsInFlight.clear();
 }
 
@@ -1067,20 +1130,40 @@ void GameConnection::handleGhostMessage(int message, uint32_t sequence) {
     }
 }
 
+GhostInfo* GameConnection::findGhost(const std::string& object) {
+    const auto it = ghostOf.find(object);
+    return it == ghostOf.end() ? nullptr : &ghosts[it->second];
+}
+
+const GhostInfo* GameConnection::findGhost(const std::string& object) const {
+    const auto it = ghostOf.find(object);
+    return it == ghostOf.end() ? nullptr : &ghosts[it->second];
+}
+
+void GameConnection::clearGhosts() {
+    ghosts.assign(1024, {});
+    ghostOf.clear();
+    ghostsCheckedAt = ~0ull;
+}
+
+void GameConnection::freeGhost(GhostInfo& ghost) {
+    ghostOf.erase(ghost.object);
+    ghost = GhostInfo{};
+}
+
 // NetConnection::getGhostIndex: only a ghost the client has (its creation
 // acknowledged, not being killed).
 int GameConnection::ghostIndex(const std::string& object) const {
     constexpr uint32_t pending = GhostInfo::NotYetGhosted | GhostInfo::Ghosting |
                                  GhostInfo::KillGhost | GhostInfo::KillingGhost;
-    for (const auto& ghost : ghosts)
-        if (ghost.index >= 0 && ghost.object == object && !(ghost.flags & pending)) return ghost.index;
-    return -1;
+    const GhostInfo* ghost = findGhost(object);
+    return ghost && !(ghost->flags & pending) ? ghost->index : -1;
 }
 
 void GameConnection::objectInScope(const std::string& object) {
     if (!scoping) return;
-    for (auto& ghost : ghosts)
-        if (ghost.index >= 0 && ghost.object == object) { ghost.flags |= GhostInfo::InScope; return; }
+    if (GhostInfo* ghost = findGhost(object)) { ghost->flags |= GhostInfo::InScope; return; }
+    if (ghostOf.size() >= ghosts.size()) return;
     NetObject* net = netObjectFor(object);
     if (!net || !net->ghostable || net->netClassId() < 0) return;
     for (int index = 0; index < 1024; ++index) {
@@ -1088,6 +1171,7 @@ void GameConnection::objectInScope(const std::string& object) {
         if (ghost.index >= 0) continue;
         ghost.object = object;
         ghost.index = index;
+        ghostOf[object] = index;
         ghost.updateMask = 0xFFFFFFFFu;
         ghost.flags = GhostInfo::NotYetGhosted | GhostInfo::InScope |
                       (net && net->scopeAlways ? GhostInfo::ScopeAlways : 0);
@@ -1098,19 +1182,16 @@ void GameConnection::objectInScope(const std::string& object) {
 
 void GameConnection::objectLocalScopeAlways(const std::string& object) {
     objectInScope(object);
-    for (auto& ghost : ghosts)
-        if (ghost.index >= 0 && ghost.object == object) { ghost.flags |= GhostInfo::ScopeLocalAlways; return; }
+    if (GhostInfo* ghost = findGhost(object)) ghost->flags |= GhostInfo::ScopeLocalAlways;
 }
 
 void GameConnection::objectLocalClearAlways(const std::string& object) {
-    for (auto& ghost : ghosts)
-        if (ghost.index >= 0 && ghost.object == object) { ghost.flags &= ~GhostInfo::ScopeLocalAlways; return; }
+    if (GhostInfo* ghost = findGhost(object)) ghost->flags &= ~GhostInfo::ScopeLocalAlways;
 }
 
 void GameConnection::objectScopeAlways(const std::string& object) {
     objectInScope(object);
-    for (auto& ghost : ghosts)
-        if (ghost.index >= 0 && ghost.object == object) { ghost.flags |= GhostInfo::ScopeAlways; return; }
+    if (GhostInfo* ghost = findGhost(object)) ghost->flags |= GhostInfo::ScopeAlways;
 }
 
 // NetConnection::ghostWritePacket scoping: every ghost not scoped always
@@ -1121,38 +1202,29 @@ void GameConnection::scopeScene() {
     for (auto& ghost : ghosts)
         if (ghost.index >= 0 && !(ghost.flags & (GhostInfo::ScopeAlways | GhostInfo::ScopeLocalAlways)))
             ghost.flags &= ~GhostInfo::InScope;
+    SceneList& scene = sceneList();
     auto* scope = controlObject_.empty() ? nullptr : EngineObjects::get<SceneObject>(controlObject_);
     if (scope) {
         objectInScope(controlObject_);
-        float visible = 1000.0f;
-        auto& engine = ScriptEngine::instance();
-        for (auto& [name, object] : engine.objects)
-            if (object && object->className == "Sky") {
-                visible = Fields::f32(object, "visibleDistance", 0.0f);
-                break;
-            }
+        const float visible = scene.sky ? Fields::f32(scene.sky, "visibleDistance", 0.0f) : 1000.0f;
         const float x = scope->transform[3], y = scope->transform[7], z = scope->transform[11];
-        std::vector<std::string> inRange;
-        for (auto& [name, object] : engine.objects) {
-            auto* net = object ? dynamic_cast<SceneObject*>(object->engine.get()) : nullptr;
+        for (SceneList::Entry& entry : scene.entries) {
+            const SceneObject* net = entry.scene;
             if (!net || !net->ghostable || net->scopeAlways || net->netClassId() < 0) continue;
             // A hidden shape is out of the scene.
-            if (auto* shape = dynamic_cast<ShapeBase*>(net); shape && shape->hidden) continue;
+            if (entry.shape && entry.shape->hidden) continue;
             // An object with its own box is in range when the box is (the
             // scene traversal reaches what the box overlaps).
-            float lo[3], hi[3];
+            entry.measure();
             float dx = net->transform[3] - x, dy = net->transform[7] - y, dz = net->transform[11] - z;
-            if (net->objectBox(lo, hi)) {
-                Point3F wlo, whi;
-                if (SimContainer::worldBox(object, wlo, whi)) {
-                    dx = x < wlo.x ? wlo.x - x : x > whi.x ? x - whi.x : 0.0f;
-                    dy = y < wlo.y ? wlo.y - y : y > whi.y ? y - whi.y : 0.0f;
-                    dz = z < wlo.z ? wlo.z - z : z > whi.z ? z - whi.z : 0.0f;
-                }
+            if (entry.hasBox && entry.hasWorldBox) {
+                const Point3F &wlo = entry.lo, &whi = entry.hi;
+                dx = x < wlo.x ? wlo.x - x : x > whi.x ? x - whi.x : 0.0f;
+                dy = y < wlo.y ? wlo.y - y : y > whi.y ? y - whi.y : 0.0f;
+                dz = z < wlo.z ? wlo.z - z : z > whi.z ? z - whi.z : 0.0f;
             }
-            if (dx * dx + dy * dy + dz * dz <= visible * visible) inRange.push_back(engine.objectKey(object));
+            if (dx * dx + dy * dy + dz * dz <= visible * visible) objectInScope(entry.key);
         }
-        for (const auto& key : inRange) objectInScope(key);
     }
     // GameConnection::doneScopingScene: in the commander map, everything
     // of the map's types (commanderScopeCallback); otherwise the
@@ -1161,20 +1233,15 @@ void GameConnection::scopeScene() {
         constexpr uint32_t scopeMask = SimContainer::TerrainObjectType | SimContainer::InteriorObjectType |
                                        SimContainer::WaterObjectType | SimContainer::PlayerObjectType |
                                        SimContainer::VehicleObjectType | SimContainer::StaticShapeObjectType;
-        std::vector<std::string> all;
-        auto& engine = ScriptEngine::instance();
-        for (auto& [name, object] : engine.objects) {
-            auto* net = object ? dynamic_cast<NetObject*>(object->engine.get()) : nullptr;
-            if (!net || !net->ghostable || net->netClassId() < 0) continue;
-            if (SimContainer::typeMask(object) & scopeMask) all.push_back(engine.objectKey(object));
+        for (SceneList::Entry& entry : scene.entries) {
+            if (!entry.net->ghostable || entry.net->netClassId() < 0) continue;
+            entry.measure();
+            if (entry.type & scopeMask) objectInScope(entry.key);
         }
-        for (const auto& key : all) objectInScope(key);
     } else {
         const uint32_t group = ServerTargets::connectionSensorGroup(*this);
-        std::vector<std::string> visible;
-        auto& engine = ScriptEngine::instance();
-        for (auto& [name, object] : engine.objects) {
-            auto* shape = object ? dynamic_cast<ShapeBase*>(object->engine.get()) : nullptr;
+        for (const SceneList::Entry& entry : scene.entries) {
+            const ShapeBase* shape = entry.shape;
             if (!shape || !shape->scopeWhenSensorVisible || shape->hidden || shape->targetId == -1 ||
                 !shape->ghostable || shape->netClassId() < 0)
                 continue;
@@ -1183,9 +1250,8 @@ void GameConnection::scopeScene() {
             const ServerTargets::Target* target = ServerTargets::serverTarget(shape->targetId);
             const bool flagMarked = target && (target->renderFlags & 0x2);
             if (flagMarked || ServerTargets::isTargetVisible(shape->targetId, group))
-                visible.push_back(engine.objectKey(object));
+                objectInScope(entry.key);
         }
-        for (const auto& key : visible) objectInScope(key);
     }
     for (auto& ghost : ghosts)
         if (ghost.index >= 0 && !(ghost.flags & (GhostInfo::InScope | GhostInfo::ScopeAlways |
@@ -1197,14 +1263,20 @@ void GameConnection::scopeScene() {
 }
 
 void GameConnection::collectDirtyMasks() {
+    if (ghostOf.empty()) return;
+    SceneList& scene = sceneList();
+    for (const SceneList::Entry& entry : scene.entries) {
+        if (!entry.net->pendingMask) continue;
+        if (GhostInfo* ghost = findGhost(entry.key); ghost && !(ghost->flags & GhostInfo::NotYetGhosted))
+            ghost->updateMask |= entry.net->pendingMask;
+    }
+    if (ghostsCheckedAt == scene.revision) return; // nothing was deleted since
+    ghostsCheckedAt = scene.revision;
     for (auto& ghost : ghosts) {
-        if (ghost.index < 0) continue;
-        if (NetObject* net = netObjectFor(ghost.object)) {
-            if (net->pendingMask && !(ghost.flags & GhostInfo::NotYetGhosted)) ghost.updateMask |= net->pendingMask;
-        } else if (!(ghost.flags & (GhostInfo::KillGhost | GhostInfo::KillingGhost))) {
-            ghost.flags |= GhostInfo::KillGhost; // the object is gone
-            ghost.updateMask = 0xFFFFFFFFu;
-        }
+        if (ghost.index < 0 || (ghost.flags & (GhostInfo::KillGhost | GhostInfo::KillingGhost))) continue;
+        if (scene.find(ghost.object) || netObjectFor(ghost.object)) continue;
+        ghost.flags |= GhostInfo::KillGhost; // the object is gone
+        ghost.updateMask = 0xFFFFFFFFu;
     }
 }
 
@@ -1226,7 +1298,7 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
         if ((ghost.flags & GhostInfo::KillGhost) && (ghost.flags & GhostInfo::NotYetGhosted)) {
             if (std::getenv("TORCH_NET_TRACE"))
                 Console::instance().printf(LogLevel::Info, "NET ghost %d freed before it was sent", ghost.index);
-            ghost = GhostInfo{};
+            freeGhost(ghost);
             continue;
         }
         maxIndex = std::max(maxIndex, ghost.index);
@@ -1234,11 +1306,12 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
         updates.push_back(&ghost);
     }
     std::string cameraKey;
-    const auto scope = ghostScope(*this, cameraKey);
+    SceneList& scene = sceneList();
+    const auto scope = ghostScope(*this, cameraKey, scene);
     std::vector<std::pair<float, GhostInfo*>> prioritized;
     prioritized.reserve(updates.size());
     for (GhostInfo* ghost : updates)
-        prioritized.emplace_back(ghostUpdatePriority(*ghost, scope, cameraKey), ghost);
+        prioritized.emplace_back(ghostUpdatePriority(*ghost, scope, cameraKey, scene), ghost);
     std::stable_sort(prioritized.begin(), prioritized.end(), [](const auto& a, const auto& b) {
         return a.first > b.first;
     });
@@ -1308,7 +1381,7 @@ void GameConnection::ghostPacketReceived(std::vector<GhostRef>& refs) {
         GhostInfo& ghost = ghosts[ref.index];
         if (ghost.index < 0) continue;
         if (ref.flags & GhostInfo::Ghosting) ghost.flags &= ~GhostInfo::Ghosting;
-        else if (ref.flags & GhostInfo::KillingGhost) ghost = GhostInfo{};
+        else if (ref.flags & GhostInfo::KillingGhost) freeGhost(ghost);
     }
 }
 
@@ -1325,6 +1398,8 @@ void serverNetProcess(double now) {
     ScriptObject* group = ScriptEngine::instance().findObject("ClientGroup");
     if (!group) return;
     const int count = group->internals["__childCount"].toInt();
+    gScene.build();
+    gSceneShared = true;
     for (int i = 0; i < count; ++i) {
         const std::string key = group->internals["__child" + std::to_string(i)].toString();
         if (auto* connection = EngineObjects::get<GameConnection>(key)) {
@@ -1334,8 +1409,8 @@ void serverNetProcess(double now) {
         }
     }
     // NetObject::collapseDirtyList: every connection has taken the dirty bits.
-    for (auto& [name, object] : ScriptEngine::instance().objects)
-        if (auto* net = object ? dynamic_cast<NetObject*>(object->engine.get()) : nullptr) net->pendingMask = 0;
+    for (SceneList::Entry& entry : sceneList().entries) entry.net->pendingMask = 0;
+    gSceneShared = false;
 }
 
 void registerGameConnectionNatives(TorqueScript& ts) {
@@ -1731,6 +1806,22 @@ bool GameConnection::canListen(const GameConnection& other) const {
     // check the listen mask for this group
     const uint32_t listenMask = ServerTargets::sensorGroupListenMask(ServerTargets::connectionSensorGroup(*this));
     return (listenMask & (1u << ServerTargets::connectionSensorGroup(other))) != 0;
+}
+
+bool GameConnection::acceptVoice(bool endOfStream, double now) {
+    voiceAllowance = std::min((double)MaxVoiceBurst,
+                              voiceAllowance + std::max(0.0, now - voiceAllowanceTime) * MaxVoicePerSecond);
+    voiceAllowanceTime = now;
+    // An end always gets through, once for each stream.
+    if (endOfStream && voiceStreamOpen) {
+        voiceStreamOpen = false;
+        voiceAllowance = std::max(0.0, voiceAllowance - 1.0);
+        return true;
+    }
+    if (voiceAllowance < 1.0) return false;
+    voiceAllowance -= 1.0;
+    voiceStreamOpen = !endOfStream;
+    return true;
 }
 
 bool GameConnection::startListening(int voice) {

@@ -6,6 +6,7 @@
 // GameConnection::writePacket. Packets are written in the form the demo
 // reader decodes and handed to the peer by `deliver`.
 #include "sim/engine_object.h"
+#include "sim/net_string_table.h"
 #include "net/torque_bit_writer.h"
 #include "net/v12_events.h"
 #include "net/v12_protocol.h"
@@ -16,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct NetEventOut {
@@ -218,6 +220,12 @@ public:
     void stopListening(int voice);
     // A server connection (the client's own) has no voice id.
     void releaseVoiceId();
+    // Voice events this client may still send: a talking client sends about
+    // 50 a second. Its stream is open from the first one to its end.
+    enum { MaxVoiceBurst = 64, MaxVoicePerSecond = 60 };
+    double voiceAllowance = MaxVoiceBurst, voiceAllowanceTime = 0.0;
+    bool voiceStreamOpen = false;
+    bool acceptVoice(bool endOfStream, double now);
     // NetConnection::checkMaxRate: mMaxRate from $pref::Net::PacketRateToClient
     // and $pref::Net::PacketSize.
     void checkMaxRate();
@@ -261,6 +269,7 @@ private:
     std::bitset<1024> stringSent;
     double lastUpdate = -1.0;
     V12::NetStringTable remoteStrings; // the client's tag ids
+    NetStrings::RemoteStrings commandStrings{8}; // texts of its latest commands
 
     struct GhostRef { int index; uint32_t mask; uint32_t flags; };
     void writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs);
@@ -269,6 +278,13 @@ private:
     void ghostPacketReceived(std::vector<GhostRef>& refs);
     void handleGhostMessage(int message, uint32_t sequence);
     std::vector<GhostInfo> ghosts = std::vector<GhostInfo>(1024);
+    // The ghost of each object in `ghosts`; an object has at most one.
+    std::unordered_map<std::string, int> ghostOf;
+    GhostInfo* findGhost(const std::string& object);
+    const GhostInfo* findGhost(const std::string& object) const;
+    void clearGhosts();
+    void freeGhost(GhostInfo& ghost);
+    uint64_t ghostsCheckedAt = ~0ull; // objectTreeRevision of the last search for deleted objects
     std::map<uint32_t, std::vector<GhostRef>> ghostsInFlight;
     bool scoping = false;
     bool ghosting = false;

@@ -37,15 +37,16 @@ inline void expandTagged(std::vector<std::string>& args, const std::vector<bool>
 
 // RemoteCommandEvent::process as the client runs it: each tagged argument,
 // last to first, becomes "\x01<local id> <text with %1-%9 expanded>" (the
-// local id of the same text in this process's NetStringTable); the command
-// name is the text of its tag.
+// local id of the same text in this process's NetStringTable, referenced by
+// `held` until its next trim); the command name is the text of its tag.
 inline std::vector<std::string> scriptArguments(const std::vector<std::string>& raw,
-                                                const std::vector<bool>& tagged) {
+                                                const std::vector<bool>& tagged,
+                                                NetStrings::RemoteStrings& held) {
     std::vector<std::string> out = raw;
     for (size_t i = out.size(); i-- > 0;) {
         if (i >= tagged.size() || !tagged[i]) continue;
         // NetStringEvent registered the text locally (translateRemoteStringId).
-        const uint32_t id = NetStrings::tagId(NetStrings::literal(raw[i]));
+        const uint32_t id = held.hold(raw[i]);
         std::vector<std::string> after(out.begin() + (long)i + 1, out.end());
         out[i] = NetStrings::expand(id, after);
     }

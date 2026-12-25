@@ -43,7 +43,8 @@ namespace {
 
 // game/banList.cc (the shipped BanList matches it): bans keyed by the
 // unique id; the transport address is kept (an IP's port wildcarded) and
-// exported but never compared.
+// exported. Without an account login every client's id is 0, so those bans
+// are told apart by the address (any port).
 struct BanInfo {
     int32_t uniqueId = 0;
     std::string transportAddress;
@@ -55,11 +56,26 @@ std::vector<BanInfo>& banList() {
 }
 int32_t platformTime() { return (int32_t)std::time(nullptr); }
 
+// "a.b.c.d" of "IP:a.b.c.d:port", or "" when the text names no such host.
+std::string banHost(const std::string& ta) {
+    if (strncasecmp(ta.c_str(), "ip:", 3) != 0) return {};
+    const std::string host = ta.substr(3, ta.find(':', 3) - 3);
+    unsigned a, b, c, d;
+    char rest;
+    return std::sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &rest) == 4 ? host : std::string();
+}
+
+bool banMatches(const BanInfo& ban, int32_t uniqueId, const std::string& ta) {
+    return ban.uniqueId == uniqueId && (uniqueId != 0 || banHost(ban.transportAddress) == banHost(ta));
+}
+
 void banListAdd(int32_t uniqueId, const std::string& ta, int32_t banTime) {
     if (banTime != 0 && banTime < platformTime()) return;
+    // Neither an account nor a host: this names nobody.
+    if (uniqueId == 0 && banHost(ta).empty()) return;
     // make sure this bastard isn't already banned on this server
     for (BanInfo& b : banList())
-        if (b.uniqueId == uniqueId) {
+        if (banMatches(b, uniqueId, ta)) {
             b.bannedUntil = banTime;
             return;
         }
@@ -78,10 +94,10 @@ void banListAddRelative(int32_t uniqueId, const std::string& ta, int32_t numSeco
     banListAdd(uniqueId, ta, numSeconds != -1 ? platformTime() + numSeconds : 0);
 }
 
-void banListRemove(int32_t uniqueId) {
+void banListRemove(int32_t uniqueId, const std::string& ta) {
     auto& list = banList();
     for (auto it = list.begin(); it != list.end(); ++it)
-        if (it->uniqueId == uniqueId) {
+        if (banMatches(*it, uniqueId, ta)) {
             list.erase(it);
             return;
         }
@@ -90,7 +106,7 @@ void banListRemove(int32_t uniqueId) {
 } // namespace
 
 // BanList::isBanned: expired bans drop out as the list is walked.
-bool banListIsBanned(int32_t uniqueId) {
+bool banListIsBanned(int32_t uniqueId, const std::string& ta) {
     const int32_t now = platformTime();
     auto& list = banList();
     for (auto it = list.begin(); it != list.end();) {
@@ -98,7 +114,7 @@ bool banListIsBanned(int32_t uniqueId) {
             it = list.erase(it);
             continue;
         }
-        if (it->uniqueId == uniqueId) return true;
+        if (banMatches(*it, uniqueId, ta)) return true;
         ++it;
     }
     return false;
@@ -627,7 +643,7 @@ void handleConnectRequest(const Address& address, V12BitStream& stream) {
     // The shipped build passes the authenticated id; without
     // authentication every client's is 0.
     if (rejectString.empty()) {
-        if (banListIsBanned(0))
+        if (banListIsBanned(0, addressString))
             rejectString = "CR_YOUAREBANNED";
         else if (globalInt("$HostGamePlayerCount") >= globalInt("$Host::MaxPlayers"))
             rejectString = "CR_SERVERFULL";
@@ -1138,11 +1154,13 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
         return VMValue("");
     });
     ts.registerNative("BanList::removeBan", [](const std::vector<VMValue>& args) -> VMValue {
-        banListRemove(args.size() > 0 ? std::atoi(args[0].toString().c_str()) : 0);
+        banListRemove(args.size() > 0 ? std::atoi(args[0].toString().c_str()) : 0,
+                      args.size() > 1 ? args[1].toString() : std::string());
         return VMValue("");
     });
     ts.registerNative("BanList::isBanned", [](const std::vector<VMValue>& args) -> VMValue {
-        return VMValue(banListIsBanned(args.size() > 0 ? std::atoi(args[0].toString().c_str()) : 0) ? 1 : 0);
+        return VMValue(banListIsBanned(args.size() > 0 ? std::atoi(args[0].toString().c_str()) : 0,
+                                       args.size() > 1 ? args[1].toString() : std::string()) ? 1 : 0);
     });
     // BanList::export(filename): written where export() writes (the
     // output folder's mod), one addAbsolute line per ban.

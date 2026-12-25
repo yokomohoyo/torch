@@ -233,6 +233,15 @@ struct Host::Impl {
     }
 
     void serveStatic(Conn& c, const std::string& path) {
+        // A name the system cannot represent ("/%FF" on Windows) throws.
+        try {
+            serveFile(c, path);
+        } catch (const std::exception&) {
+            notFound(c);
+        }
+    }
+
+    void serveFile(Conn& c, const std::string& path) {
         if (options.webRoot.empty()) return notFound(c);
         std::string rel = path == "/" ? "index.html" : path.substr(1);
         std::error_code ec;
@@ -264,7 +273,11 @@ struct Host::Impl {
         std::string body, mime;
         MapProvider provider = mapProvider;
         mutex.unlock();
-        bool ok = provider(map, what, body, mime);
+        bool ok = false;
+        try {
+            ok = provider(map, what, body, mime);
+        } catch (const std::exception&) {
+        }
         mutex.lock();
         if (!ok) return notFound(c);
         respond(c, 200, "OK", mime, body, false);

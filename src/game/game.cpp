@@ -685,11 +685,14 @@ static float hazeAt(const World& world, float dist) {
 // Static-world ray (interiors and terrain) from a to b in Y-up space, for
 // client projectile flight. Terrain hits only a downward crossing of a solid
 // square, so rays from inside underground bases and through holes pass.
+static constexpr float MaxTerrainWalk = 50000.0f; // metres, far beyond any view distance
 bool World::castStaticRay(const Point3F& a, const Point3F& b, ProjectilePhysics::RayHit& hit) {
     World& world = *this;
     const Point3F d{b.x - a.x, b.y - a.y, b.z - a.z};
     const float length = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
-    if (length < 1e-6f) return false;
+    // Lengths come from the server: the terrain walk below never ends once a
+    // step is too small to change the distance.
+    if (!(length >= 1e-6f) || !std::isfinite(length)) return false;
     const Point3F dir{d.x / length, d.y / length, d.z / length};
     float best = length;
     bool found = false;
@@ -709,7 +712,8 @@ bool World::castStaticRay(const Point3F& a, const Point3F& b, ProjectilePhysics:
         const float step = 0.5f;
         bool wasBelow = below(a);
         float prev = 0.0f;
-        for (float s = std::min(step, best); ; s = std::min(s + step, best)) {
+        const float walk = std::min(best, MaxTerrainWalk);
+        for (float s = std::min(step, walk); ; s = std::min(s + step, walk)) {
             const Point3F p{a.x + dir.x * s, a.y + dir.y * s, a.z + dir.z * s};
             const bool isBelow = below(p);
             if (isBelow && !wasBelow) {
@@ -731,7 +735,7 @@ bool World::castStaticRay(const Point3F& a, const Point3F& b, ProjectilePhysics:
             }
             wasBelow = isBelow;
             prev = s;
-            if (s >= best) break;
+            if (s >= walk) break;
         }
     }
     if (found) hit.t = best / length;
@@ -14779,7 +14783,8 @@ void Game::startLocalGame(const char* map, std::vector<MisObject>* sceneObjects)
 void Game::dispatchClientCommand(const std::vector<std::string>& raw, const std::vector<bool>& tagged) {
     // RemoteCommandEvent::process: every server command runs as the script
     // function clientCmd<name> with its arguments, tags expanded.
-    const std::vector<std::string> args = RemoteCommand::scriptArguments(raw, tagged);
+    const std::vector<std::string> args = RemoteCommand::scriptArguments(raw, tagged, serverStrings);
+    serverStrings.trim();
     if (args.empty()) return;
     if (commandTap) commandTap(args);
     if (auto* ts = Engine::instance().script().ts()) {

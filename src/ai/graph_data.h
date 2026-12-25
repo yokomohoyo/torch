@@ -444,7 +444,8 @@ struct TerrainGraphInfo {
     bool shadowed(int32_t n) const { return squareType(n) == GraphNodeShadowed; }
     bool submerged(int32_t n) const { return squareType(n) == GraphNodeSubmerged; }
     bool haveConsData() const { return !consolidated.empty(); }
-    float shadowHeight(int32_t n) const { return shadowHeights[(size_t)n]; }
+    // A graph saved from a running game has no heights: open above.
+    float shadowHeight(int32_t n) const { return (size_t)n < shadowHeights.size() ? shadowHeights[(size_t)n] : 1e17f; }
     bool inGraphArea(const Point3F& loc) const { return locToIndex(loc) >= 0; }
     bool steep(int32_t n) const { return navigableFlags[(size_t)n] & GroundNodeSteep; }
 

@@ -483,7 +483,8 @@ void JetManager::initEdge(GraphEdge& edge, const GraphNode* src, const GraphNode
 void JetManager::replaceEdge(GraphBridgeData& B) {
     GraphNode* src = gNavGraph->lookupNode(B.nodes[1]);
     GraphNode* dst = gNavGraph->lookupNode(B.nodes[0]);
-    GraphEdge* edge = src->getEdgeTo(dst);
+    GraphEdge* edge = src && dst ? src->getEdgeTo(dst) : nullptr;
+    if (!edge) return; // nothing there to replace
     if (B.isUnreachable()) {
         edge->setSteep(true);
         edge->setJetting();

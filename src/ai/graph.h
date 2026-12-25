@@ -1017,6 +1017,7 @@ public:
 
     // Loading and the run-time graph
     bool load(const std::vector<uint8_t>& bytes, bool isSpawn = false);
+    const char* partOutOfRange() const;
     bool serializeGraph(std::vector<uint8_t>& bytes, bool spawnGraph) const;
     bool loadGraph();
     bool loadGraph(const std::string& missionName);

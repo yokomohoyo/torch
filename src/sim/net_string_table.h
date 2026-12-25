@@ -4,7 +4,9 @@
 // by text.
 #include <cstdint>
 #include <cstdlib>
+#include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace NetStrings {
@@ -20,6 +22,26 @@ const std::string* lookup(uint32_t id);
 // OP_TAG_TO_STR: a 'literal' converts once; evaluating it again does not
 // take another reference.
 std::string literal(const std::string& text);
+
+// The references the texts of one remote side hold. Only the most recent
+// ones are kept, so what a peer sends cannot use up the table.
+class RemoteStrings {
+public:
+    explicit RemoteStrings(size_t limit) : limit_(limit) {}
+    ~RemoteStrings() { trim(0); }
+    RemoteStrings(const RemoteStrings&) = delete;
+    RemoteStrings& operator=(const RemoteStrings&) = delete;
+    // The id of `text`, referenced at least until the next trim().
+    uint32_t hold(const std::string& text);
+    void trim() { trim(limit_); }
+    void trim(size_t count);
+
+private:
+    struct Held { std::string text; uint32_t id; };
+    size_t limit_;
+    std::list<Held> recent_; // latest first
+    std::unordered_map<std::string, std::list<Held>::iterator> byText_;
+};
 
 inline bool isTag(const std::string& value) { return !value.empty() && value[0] == TagPrefix; }
 inline uint32_t tagId(const std::string& value) {

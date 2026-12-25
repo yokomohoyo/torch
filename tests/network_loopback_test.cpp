@@ -271,6 +271,9 @@ public:
 };
 
 int main() {
+    // Outlives every other static, as the connections of a closing server do.
+    static NetStrings::RemoteStrings heldAtExit(8);
+    heldAtExit.hold("still held at exit");
     // Only this PC and private networks get the faster stream while loading.
     for (const char* address : {"IP:127.0.0.1:28000", "ip:10.1.2.3:1", "IP:172.16.0.1:1", "IP:172.31.0.1:1", "IP:192.168.88.25:28000"})
         assert(GameConnection::isNearbyAddress(address));
@@ -4299,8 +4302,76 @@ int main() {
         // memory of whoever runs the command.
         std::vector<std::string> bomb(12, "%1%1%1%1%1%1%1%1%1%1%1%1%1%1%1%1");
         bomb.back() = std::string(200, 'x');
-        for (const auto& argument : RemoteCommand::scriptArguments(bomb, std::vector<bool>(bomb.size(), true)))
+        NetStrings::RemoteStrings held(4);
+        for (const auto& argument : RemoteCommand::scriptArguments(bomb, std::vector<bool>(bomb.size(), true), held))
             assert(argument.size() <= NetStrings::MaxExpandedText + 16);
+    }
+    {
+        // Texts a peer makes up do not use up the string table, and leave
+        // the strings of others alone.
+        const uint32_t mine = NetStrings::add("RemoteStringsMine");
+        {
+            NetStrings::RemoteStrings held(4);
+            for (int i = 0; i < 3000; ++i) {
+                const auto args = RemoteCommand::scriptArguments({"Probe", "made up " + std::to_string(i)}, {false, true}, held);
+                assert(args[1].substr(args[1].find(' ') + 1) == "made up " + std::to_string(i));
+                held.trim();
+            }
+            assert(held.hold("RemoteStringsMine") == mine);
+            // A script releasing the text must not make the holder release
+            // whatever takes its place.
+            const uint32_t released = held.hold("RemoteStringsReleased");
+            NetStrings::remove(released);
+            const uint32_t other = NetStrings::add("RemoteStringsOther");
+            held.trim(0);
+            assert(NetStrings::lookup(other) && *NetStrings::lookup(other) == "RemoteStringsOther");
+            NetStrings::remove(other);
+        }
+        assert(NetStrings::lookup(mine) && *NetStrings::lookup(mine) == "RemoteStringsMine");
+        NetStrings::remove(mine);
+    }
+    {
+        // Without accounts every client is number 0: a ban holds for the
+        // banned address only, whatever its port.
+        utilityScript->execute("BanList::add(0, \"IP:1.2.3.4:28000\", 60); BanList::add(0, \"IP:1.2.3.5:1\", 60);"
+                               "BanList::add(0, \"0\", 60); BanList::add(0, \"Local\", 60);");
+        assert(banListIsBanned(0, "IP:1.2.3.4:5000") && banListIsBanned(0, "ip:1.2.3.5:28000"));
+        assert(!banListIsBanned(0, "IP:1.2.3.40:28000") && !banListIsBanned(0, "IP:1.2.3.6:28000"));
+        assert(!banListIsBanned(0, "") && !banListIsBanned(0, "Local") && !banListIsBanned(0, "0"));
+        utilityScript->execute("BanList::removeBan(0, \"IP:1.2.3.4:28000\");");
+        assert(!banListIsBanned(0, "IP:1.2.3.4:5000") && banListIsBanned(0, "IP:1.2.3.5:28000"));
+        utilityScript->execute("BanList::removeBan(0, \"IP:1.2.3.5:28000\");");
+    }
+    {
+        // Voice from one client: talking gets through, a flood does not, and
+        // an end counts once.
+        GameConnection speaker;
+        double now = 1000.0;
+        for (int i = 0; i < 500; ++i, now += 0.02) assert(speaker.acceptVoice(false, now));
+        assert(speaker.acceptVoice(true, now));
+        int accepted = 0;
+        for (int i = 0; i < 5000; ++i) accepted += speaker.acceptVoice(i % 2, now);
+        assert(accepted <= 2 * GameConnection::MaxVoiceBurst);
+        assert(!speaker.acceptVoice(true, now) && speaker.acceptVoice(false, now + 1.0));
+    }
+    {
+        // What a client may put in one packet.
+        auto accepts = [](int events, int classId) {
+            V12BitWriter w;
+            for (int i = 0; i < events; ++i) {
+                w.writeFlag(true);
+                w.writeUnsigned((uint32_t)classId, 6);
+                if (classId == 19) w.writeFlag(false);
+            }
+            w.writeFlag(false);
+            w.writeFlag(false);
+            const auto bytes = w.data();
+            V12BitStream in(bytes.data(), bytes.size());
+            V12::NetStringTable strings;
+            std::vector<V12::ServerEvent> list;
+            return V12::readServerEvents(in, strings, list, {}, false, 1, true);
+        };
+        assert(accepts(V12::MaxClientEvents, 2) && !accepts(V12::MaxClientEvents + 1, 2) && !accepts(1, 19));
     }
     // GameConnection::setBlackOut: no time sets the level at once; a timed
     // fade starts from the other extreme.

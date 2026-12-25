@@ -98,6 +98,8 @@ int main() {
     CHECK(get(port, "/%2e%2e/secret.txt").find("404") != std::string::npos);
     CHECK(get(port, "/..%5csecret.txt").find("404") != std::string::npos);
     CHECK(get(port, "/nope.js").find("404") != std::string::npos);
+    CHECK(get(port, "/%FF").find("404") != std::string::npos);
+    CHECK(get(port, "/map/%FF/info.json").find("404") != std::string::npos);
     CHECK(get(port, "/vendor").find("404") != std::string::npos);
     // View-only: no POST.
     CHECK(get(port, "/order", "POST").find("405") != std::string::npos);

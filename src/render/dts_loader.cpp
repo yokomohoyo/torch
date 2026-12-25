@@ -736,7 +736,7 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
         for (size_t vi = 0; vi < md.tvertIndices.size(); ++vi)
             md.tvertIndices[vi] = (int32_t)vi;
         for (int pi = 0; pi < numPrims; pi++) {
-            if (primNumElems[pi] < 3) continue;
+            if (primNumElems[pi] < 3 || primStart[pi] < 0) continue;
             int32_t type = primMatIdx[pi] & (3 << 30);
             if (type == (1 << 30)) {
                 for (int i = 0; i + 2 < primNumElems[pi]; i++) {

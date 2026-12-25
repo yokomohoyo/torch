@@ -1610,8 +1610,8 @@ bool Texture::decodeBM8(const uint8_t* data, size_t size,
             palette[i * 4 + 3] = 255;
     }
 
-    size_t pixelCount = (size_t)w * (size_t)h;
-    if (pixelCount > byteSize) pixelCount = byteSize;
+    const size_t pixelCount = (size_t)w * (size_t)h;
+    if (pixelCount > byteSize) return false;
 
     outPixels.resize(pixelCount * 4);
     for (size_t i = 0; i < pixelCount; i++) {

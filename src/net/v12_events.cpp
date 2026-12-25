@@ -47,7 +47,7 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
                       std::vector<ServerEvent>& events,
                       const V12Vec3& compressionPoint,
                       bool includesVoiceClientId,
-                      uint32_t defaultVoiceClientId) {
+                      uint32_t defaultVoiceClientId, bool fromClient) {
     bool guaranteedPhase = false;
     int previousSequence = -1;
     bool more = stream.readFlag();
@@ -60,6 +60,9 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
         }
         EventHeader header;
         if (!readEventHeader(stream, guaranteedPhase, header)) return false;
+        // GhostAlways objects and datablocks go from a server to a client.
+        if (fromClient && (events.size() >= MaxClientEvents || header.classId == 3 || header.classId == 19))
+            return false;
         if (guaranteedPhase && header.sequential)
             header.sequence = (uint8_t)((previousSequence + 1) & 0x7f);
         ServerEvent event;
@@ -177,8 +180,9 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
                 return false;
             if (const char* name = dataBlockClassName(event.datablockClass))
                 event.datablockClassName = name;
+            event.datablockData = std::make_shared<DecodedDataBlock>();
             if (!V12::readDataBlockPayload(stream, event.datablockClass,
-                                           &event.datablockData)) return false;
+                                           event.datablockData.get())) return false;
         } else if (header.classId == 22) {
             event.message = stream.readString();
         } else if (header.classId == 23) {

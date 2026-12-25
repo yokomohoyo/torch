@@ -503,8 +503,55 @@ bool NavigationGraph::load(const std::vector<uint8_t>& bytes, bool isSpawn) {
             Ok = false;
         }
     }
+    if (const char* part = Ok ? partOutOfRange() : nullptr) {
+        conPrintf("NAV graph refused: bad numbers in its %s", part);
+        Ok = false;
+    }
+    // A graph refused half way must not be used.
+    if (!Ok) {
+        mEdgeInfoList.clear();
+        mNodeInfoList.clear();
+        mNodeVolumes.clear();
+        mNodeVolumes.mPlanes.clear();
+        mTerrainInfo = TerrainGraphInfo();
+        mBridgeList.clear();
+        mLOSHashTable.clear();
+        mLOSTable = nullptr;
+    }
     mSourceHaveVolumes = mNodeVolumes.size() == mNodeInfoList.size() && !mNodeVolumes.empty();
     return Ok;
+}
+
+// The graph is used without further checks: every index in the file has to
+// name something the file holds. The part that does not, or null.
+const char* NavigationGraph::partOutOfRange() const {
+    const TerrainGraphInfo& terrain = mTerrainInfo;
+    const int64_t indoor = (int64_t)mNodeInfoList.size(), outdoor = (int64_t)terrain.consolidated.size();
+    if (indoor + outdoor > INT16_MAX) return "node count"; // node indices are 16 bits
+    if (outdoor || terrain.gridDimensions.x > 0 || terrain.gridDimensions.y > 0) {
+        const Point2I size = terrain.gridDimensions;
+        const int64_t count = (int64_t)size.x * size.y;
+        if (size.x <= 0 || size.y <= 0 || terrain.nodeCount != count ||
+            terrain.navigableFlags.size() != (size_t)count || terrain.neighborFlags.size() != (size_t)count ||
+            (!terrain.shadowHeights.empty() && terrain.shadowHeights.size() != (size_t)count))
+            return "terrain grid";
+        for (const OutdoorNodeInfo& node : terrain.consolidated) {
+            const int32_t level = std::max<int32_t>(node.getLevel(), 0);
+            if (level > 15) return "terrain nodes";
+            const int64_t x = (int64_t)node.getPoint().x - terrain.originGrid.x,
+                          y = (int64_t)node.getPoint().y - terrain.originGrid.y, width = 1 << level;
+            if (x < 0 || y < 0 || x + width > size.x || y + width > size.y) return "terrain nodes";
+        }
+    }
+    for (const GraphEdgeInfo& edge : mEdgeInfoList)
+        for (const auto& way : edge.to)
+            if (way.dest < 0 || way.dest >= indoor) return "edges";
+    for (const GraphVolInfo& volume : mNodeVolumes)
+        if (volume.mPlaneCount < 2 || volume.mPlaneIndex < 0 ||
+            (int64_t)volume.mPlaneIndex + volume.mPlaneCount > (int64_t)mNodeVolumes.mPlanes.size())
+            return "volumes";
+    // Bridges may be out of date after an edit: pushBridges() skips those.
+    return nullptr;
 }
 
 bool NavigationGraph::serializeGraph(std::vector<uint8_t>& bytes, bool spawnGraph) const {
@@ -726,6 +773,13 @@ int32_t NavigationGraph::setupOutdoorNodes(const GridArea& area_in, const Consol
         for (GraphNode*& node : grid_out)
             if (node && !selected.contains(node)) node = nullptr;
     }
+
+    // Squares of a bad file may overlap: every node is listed once, and one
+    // that is not listed has no index and leaves the grid too.
+    std::unordered_set<GraphNode*> listed;
+    std::erase_if(list_out, [&](GraphNode* node) { return !listed.insert(node).second; });
+    for (GraphNode*& node : grid_out)
+        if (node && !listed.contains(node)) node = nullptr;
 
     // Larger squares come first in the list.
     for (size_t i = 0; i < list_out.size(); i++) static_cast<OutdoorNode*>(list_out[i])->mIndex = (int16_t)i;
@@ -1729,6 +1783,7 @@ const char* NavigationGraph::pushBridges() {
     if (!mBridgeListMatchesRuntimeGraph) return "Debug-filtered graph needs fresh bridges - call findBridges()";
 
     for (GraphBridgeData& B : mBridgeList) {
+        if (std::max(B.nodes[0], B.nodes[1]) >= mNumOutdoor + mNumIndoor) continue; // not in this graph
         if (!B.isReplacement()) {
             for (int32_t k = 0; k < 2; k++) {
                 auto* src = static_cast<RegularNode*>(mNodeList[B.nodes[k ^ 0]]);
