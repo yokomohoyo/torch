@@ -6871,6 +6871,7 @@ void World::spawnExplosionData(const V12::DecodedDataBlock* explosion, uint32_t 
         if (shapeIndex >= 0 && effectExplosionShapes.size() < maxEffectInstances) {
             EffectExplosionShape instance;
             instance.pos = effectOrigin;
+            instance.normal = impactNormal;
             instance.shapeIndex = shapeIndex;
             // The instance clock runs from its own onAdd.
             instance.age = -startDelay;
@@ -7954,12 +7955,23 @@ void World::renderParticles() {
             debrisShader->setUniform("uUseTexture", (int32_t)1);
             debrisShader->setUniform("uUseLightmap", (int32_t)0);
         }
+        // Half of the shape lies inside the surface that was hit; that surface
+        // must not hide it, while anything standing on it still does.
+        constexpr float SurfaceClearance = 0.3f;
+        const Point3F& n = instance.normal;
+        const float surface = n.x * instance.pos.x + n.y * instance.pos.y + n.z * instance.pos.z + SurfaceClearance;
+        if (debrisShader) {
+            debrisShader->setUniform("uOnSurface", ColorF{n.x, n.y, n.z, surface});
+            debrisShader->setUniform("uOnSurfaceEye",
+                n.x * r.cameraPos.x + n.y * r.cameraPos.y + n.z * r.cameraPos.z - surface);
+        }
         const float elapsed = std::max(0.0f, instance.age - instance.delay);
         if (instance.ambientIndex >= 0)
             shape.renderAnimationIndex(instance.ambientIndex, elapsed * instance.playSpeed,
                                        nullptr, 0, nullptr, 0, DTSShape::SelectDetail);
         else
             shape.render(DTSShape::SelectDetail);
+        if (debrisShader) debrisShader->setUniform("uOnSurfaceEye", 0.0f);
     }
     std::vector<size_t> decalOrder(effectDecals.size());
     std::iota(decalOrder.begin(), decalOrder.end(), 0);

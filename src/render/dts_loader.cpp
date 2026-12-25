@@ -476,6 +476,8 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
     auto rU8 = [&]() -> uint8_t { if (pos >= size) { return 0; } return data[pos++]; };
     auto skip = [&](size_t n) { pos = (pos + n <= size) ? pos + n : size; };
     auto eof = [&]() { return pos >= size; };
+    // Same basis as DTSBuf: swap y/z into Torch model space.
+    auto toModel = [](const Point3F& p) { return Point3F{p.x, p.z, p.y}; };
     auto readCount = [&](int32_t maximum) -> int32_t {
         const int32_t value = rS32();
         if (value < 0 || value > maximum) {
@@ -497,10 +499,11 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
     result.radius = rF32();
     (void)rF32(); // tubeRadius
     result.center.x = rF32(); result.center.y = rF32(); result.center.z = rF32();
+    result.center = toModel(result.center);
     float bminx = rF32(), bminy = rF32(), bminz = rF32();
     float bmaxx = rF32(), bmaxy = rF32(), bmaxz = rF32();
-    result.boundsMin = {bminx, bminy, bminz};
-    result.boundsMax = {bmaxx, bmaxy, bmaxz};
+    result.boundsMin = toModel({bminx, bminy, bminz});
+    result.boundsMax = toModel({bmaxx, bmaxy, bmaxz});
     result.hasBounds = bmaxx >= bminx && bmaxy >= bminy && bmaxz >= bminz;
 
     // Header counts (read sequentially from stream, stored at output positions [0]-[14])
@@ -550,8 +553,8 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
     std::vector<Point3F> defTrans(numNodeStates);
     for (int i = 0; i < numNodeStates; i++) {
         int16_t rx = rS16(), ry = rS16(), rz = rS16(), rw = rS16();
-        defRot[i] = {(float)rx/32767.f, (float)ry/32767.f, (float)rz/32767.f, (float)rw/32767.f};
-        defTrans[i] = {rF32(), rF32(), rF32()};
+        defRot[i] = {(float)rx/32767.f, (float)rz/32767.f, (float)ry/32767.f, (float)rw/32767.f};
+        defTrans[i] = toModel({rF32(), rF32(), rF32()});
     }
 
     // Object states (F32 vis, S32 frameIndex, S32 matFrameIndex per state)
@@ -583,7 +586,7 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
     }
 
     // Sequences. v17+ index the shared node-state pool (defaults first,
-    // then keyframes) in the old loader's native basis.
+    // then keyframes), already in model space.
     int32_t numSeqs = capCount(rS32());
     std::vector<std::pair<int32_t, DTSShape::Animation>> oldAnimations;
     {
@@ -778,51 +781,13 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
         md.numTVertsPerFrame = vertsPerFrame;
         md.numFrames = vertsPerFrame > 0 ? std::max(1, std::min(numFrames, numVerts / vertsPerFrame)) : 1;
         if (md.numFrames > 1) { md.frameVertices = verts; md.frameNormals = norms; }
-        // Fix winding: first check if winding is already correct using vertex normals.
-        // Only apply center-based fix when vertex normals reveal systematic winding errors.
-        {
-            Point3F center{0,0,0};
-            for (auto& v : md.vertices) { center.x += v.pos.x; center.y += v.pos.y; center.z += v.pos.z; }
-            float invN = 1.0f / std::max(1, (int)md.vertices.size());
-            center.x *= invN; center.y *= invN; center.z *= invN;
-
-            // First pass: check if vertex normals agree with face normals
-            int disagreeCount = 0, totalCount = 0;
-            for (size_t fi = 0; fi + 2 < md.indices.size(); fi += 3) {
-                int i0 = md.indices[fi], i1 = md.indices[fi+1], i2 = md.indices[fi+2];
-                if (i0 < 0 || i0 >= (int)md.vertices.size() || i1 < 0 || i1 >= (int)md.vertices.size() || i2 < 0 || i2 >= (int)md.vertices.size()) continue;
-                if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-                auto& v0 = md.vertices[i0].pos; auto& v1 = md.vertices[i1].pos; auto& v2 = md.vertices[i2].pos;
-                float e1x = v1.x-v0.x, e1y = v1.y-v0.y, e1z = v1.z-v0.z;
-                float e2x = v2.x-v0.x, e2y = v2.y-v0.y, e2z = v2.z-v0.z;
-                float fnx = e1y*e2z - e1z*e2y, fny = e1z*e2x - e1x*e2z, fnz = e1x*e2y - e1y*e2x;
-                auto& n0 = md.vertices[i0].normal; auto& n1 = md.vertices[i1].normal; auto& n2 = md.vertices[i2].normal;
-                float vnx = n0.x+n1.x+n2.x, vny = n0.y+n1.y+n2.y, vnz = n0.z+n1.z+n2.z;
-                float nDot = fnx*vnx + fny*vny + fnz*vnz;
-                float nlen = sqrtf(vnx*vnx + vny*vny + vnz*vnz);
-                totalCount++;
-                if (nlen > 0.001f && nDot < 0) disagreeCount++;
-            }
-
-            // If vertex normals disagree on many faces, winding is systematically wrong — fix it with center test
-            bool needsFix = (totalCount > 0 && (float)disagreeCount / totalCount > 0.3f);
-
-            if (needsFix) {
-                for (size_t fi = 0; fi + 2 < md.indices.size(); fi += 3) {
-                    int i0 = md.indices[fi], i1 = md.indices[fi+1], i2 = md.indices[fi+2];
-                    if (i0 < 0 || i0 >= (int)md.vertices.size() || i1 < 0 || i1 >= (int)md.vertices.size() || i2 < 0 || i2 >= (int)md.vertices.size()) continue;
-                    if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-                    auto& v0 = md.vertices[i0].pos; auto& v1 = md.vertices[i1].pos; auto& v2 = md.vertices[i2].pos;
-                    float fcx = (v0.x+v1.x+v2.x)/3.0f, fcy = (v0.y+v1.y+v2.y)/3.0f, fcz = (v0.z+v1.z+v2.z)/3.0f;
-                    float e1x = v1.x-v0.x, e1y = v1.y-v0.y, e1z = v1.z-v0.z;
-                    float e2x = v2.x-v0.x, e2y = v2.y-v0.y, e2z = v2.z-v0.z;
-                    float fnx = e1y*e2z - e1z*e2y, fny = e1z*e2x - e1x*e2z, fnz = e1x*e2y - e1y*e2x;
-                    float dx = fcx-center.x, dy = fcy-center.y, dz = fcz-center.z;
-                    float dot = fnx*dx + fny*dy + fnz*dz;
-                    if (dot < 0) { std::swap(md.indices[fi+1], md.indices[fi+2]); }
-                }
-            }
+        // The swap is a mirror, which also turns the file's clockwise faces outward.
+        for (auto& vertex : md.vertices) {
+            vertex.pos = toModel(vertex.pos);
+            vertex.normal = toModel(vertex.normal);
         }
+        for (auto& vertex : md.frameVertices) vertex = toModel(vertex);
+        for (auto& normal : md.frameNormals) normal = toModel(normal);
         if (!md.vertices.empty() && !md.indices.empty()) {
         result.meshes.push_back(std::move(md));
         }

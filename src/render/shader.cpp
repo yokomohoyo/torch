@@ -28,6 +28,9 @@ layout(location = 9) in vec2 aBladeWind;
 uniform mat4 uProjection;
 uniform mat4 uView;
 uniform mat4 uModel;
+// The surface an explosion happened on, and the eye's height above it (0: none).
+uniform vec4 uOnSurface = vec4(0.0);
+uniform float uOnSurfaceEye = 0.0;
 uniform vec3 uDIFProbeOrigin;
 uniform float uDIFProbeStep = 1.0;
 uniform vec3 uCamPos = vec3(0);
@@ -160,6 +163,16 @@ void main() {
         }
     }
     gl_Position = uProjection * uView * worldPos;
+    // What lies behind the surface gets the depth of the surface in front of
+    // it, seen from the eye. Only depth changes, never the place on screen.
+    if (uOnSurfaceEye > 0.0) {
+        float height = dot(uOnSurface.xyz, worldPos.xyz) - uOnSurface.w;
+        if (height < 0.0) {
+            vec4 eye = uProjection[3];
+            vec4 onSurface = eye + (gl_Position - eye) * (uOnSurfaceEye / (uOnSurfaceEye - height));
+            if (onSurface.w > 0.0) gl_Position.z = onSurface.z / onSurface.w * gl_Position.w;
+        }
+    }
     vNormal = mat3(uModel) * aNormal;
     vUV = aUV;
     vUV2 = aUV2;

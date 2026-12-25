@@ -688,6 +688,7 @@ private:
     // ExplosionData dtsFileName: the explosion's own animated shape.
     struct EffectExplosionShape {
         Point3F pos{};
+        Point3F normal{0, 1, 0}; // of the surface it happened on
         int shapeIndex = -1;
         int ambientIndex = -1;
         float age = 0.0f;
