@@ -282,6 +282,7 @@ void particles() {
     CHECK(m.ejectionPeriodMS == 1);
     CHECK(m.ejectionVelocity == 300 && m.velocityVariance == 100);
     CHECK(m.thetaMin == 60 && m.thetaMax == 80);
+    CHECK(m.phiReferenceVel == 0 && m.phiVariance == 360);
     CHECK(m.orientParticles);
     CHECK(m.lifetimeMS == (100 >> 5 << 5));
     CHECK(m.particleRefs.size() == 1 && m.particleRefs[0] == wire(49));

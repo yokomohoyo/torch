@@ -643,6 +643,10 @@ private:
         // each particle ejected along its own offset. Negative: not radial.
         float radialRadius = -1.0f;
         Point3F radialNormal{0, 1, 0};
+        // An explosion's emitter: the surface that was hit, which must not cut
+        // off the particles' lower parts.
+        bool onSurface = false;
+        Point3F surfacePoint{}, surfaceNormal{0, 1, 0};
         std::vector<uint32_t> textures;
         std::vector<float> textureDurations;
     };
@@ -658,6 +662,8 @@ private:
         uint32_t texture = UINT32_MAX;
         uint32_t mapTexture = UINT32_MAX;
         bool drawMapTexture = false;
+        bool onSurface = false; // an explosion's, as EffectEmitter
+        Point3F surfacePoint{}, surfaceNormal{0, 1, 0};
     };
     std::vector<EffectShockwave> effectShockwaves;
 

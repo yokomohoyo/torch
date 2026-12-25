@@ -143,7 +143,7 @@ void emitter(Stream& s) {
     const bool hasPhiRef = s.readFlag();
     const uint32_t phiRef = hasPhiRef ? s.readRange(0, 360) : 0;
     const bool hasPhiVariance = s.readFlag();
-    const uint32_t phiVariance = hasPhiVariance ? s.readRange(0, 360) : 0;
+    const uint32_t phiVariance = hasPhiVariance ? s.readRange(0, 360) : 360;
     const bool overrideAdvances = s.readFlag();
     const bool orientParticles = s.readFlag();
     const bool orientOnVelocity = s.readFlag();

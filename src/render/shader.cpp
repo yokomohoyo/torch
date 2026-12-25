@@ -2307,8 +2307,20 @@ uniform mat4 uProjection;
 uniform mat4 uView;
 out vec2 vUV;
 out vec4 vColor;
+// As in the default vertex shader: see uOnSurface there.
+uniform vec4 uOnSurface = vec4(0.0);
+uniform float uOnSurfaceEye = 0.0;
+
 void main() {
     gl_Position = uProjection * uView * vec4(aPos, 1.0);
+    if (uOnSurfaceEye > 0.0) {
+        float height = dot(uOnSurface.xyz, aPos) - uOnSurface.w;
+        if (height < 0.0) {
+            vec4 eye = uProjection[3];
+            vec4 onSurface = eye + (gl_Position - eye) * (uOnSurfaceEye / (uOnSurfaceEye - height));
+            if (onSurface.w > 0.0) gl_Position.z = onSurface.z / onSurface.w * gl_Position.w;
+        }
+    }
     vUV = aUV;
     vColor = aColor;
 }

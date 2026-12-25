@@ -679,6 +679,18 @@ void Renderer::spriteBatchAdd(float* verts, uint32_t texId, bool additive) {
     }
 }
 
+void Renderer::setSpriteSurface(const Point3F& point, const Point3F& normal) {
+    spriteBatchFlush();
+    const float distance = normal.x * point.x + normal.y * point.y + normal.z * point.z + SurfaceClearance;
+    spriteSurface = {normal.x, normal.y, normal.z, distance};
+    spriteSurfaceEye = normal.x * cameraPos.x + normal.y * cameraPos.y + normal.z * cameraPos.z - distance;
+}
+
+void Renderer::clearSpriteSurface() {
+    spriteBatchFlush();
+    spriteSurfaceEye = 0.0f;
+}
+
 void Renderer::spriteBatchFlush() {
     if (spriteBatchCount == 0) return;
     initSpriteVAO();
@@ -694,6 +706,8 @@ void Renderer::spriteBatchFlush() {
     ss->bind();
     ss->setUniform("uProjection", projection);
     ss->setUniform("uView", view);
+    ss->setUniform("uOnSurface", spriteSurface);
+    ss->setUniform("uOnSurfaceEye", spriteSurfaceEye);
     if (spriteBatchTex == UINT32_MAX) {
         ss->setUniform("uUseTexture", false);
     } else {
@@ -991,8 +1005,16 @@ void Renderer::drawShockwaveRing(const Point3F& center, float radius, float widt
         spriteBatchAdd(verts, texture, additive);
       }
     };
+    initSpriteVAO();
+    GLboolean depthWrite = GL_TRUE;
+    const GLboolean blendWasOn = glIsEnabled(GL_BLEND);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWrite);
+    glEnable(GL_BLEND);
+    glDepthMask(GL_FALSE);
     drawSurface(0.0f, height);
     if (renderBottom) drawSurface(height, -height);
+    glDepthMask(depthWrite);
+    if (!blendWasOn) glDisable(GL_BLEND);
 }
 
 Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {

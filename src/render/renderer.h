@@ -743,6 +743,11 @@ public:
                            const ColorF& color, float texWrap = 1.0f,
                            bool additive = true, bool renderBottom = false,
                            const Point3F& normal = {0, 1, 0});
+    // Sprites and rings drawn from here on belong to an effect on the surface
+    // through `point`: that surface does not hide their parts below it.
+    static constexpr float SurfaceClearance = 0.3f;
+    void setSpriteSurface(const Point3F& point, const Point3F& normal);
+    void clearSpriteSurface();
     void drawTexturedRect(const Point3F& a, const Point3F& b, uint32_t texture);
     void drawTexturedRectUV(const Point3F& a, const Point3F& b, uint32_t texture, float u0, float v0, float u1, float v1, const ColorF* tint = nullptr);
     void flushSpriteBatch();
@@ -858,6 +863,8 @@ private:
     bool spriteBatchDepthWrite = true;
     bool spriteBatchBlend = true;
     int spriteBatchCount = 0;
+    ColorF spriteSurface{0, 0, 0, 0}; // normal, plane distance
+    float spriteSurfaceEye = 0.0f;    // eye height above it, 0 when unused
     static constexpr int SPRITE_BATCH_MAX = 512; // max rects per batch
     static constexpr int MAX_DYNAMIC_LIGHTS = 8;
 

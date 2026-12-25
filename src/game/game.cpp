@@ -6788,6 +6788,9 @@ void World::spawnExplosionData(const V12::DecodedDataBlock* explosion, uint32_t 
         emitter.burstCount = std::max(0, burstCount);
         emitter.radialRadius = radialRadius;
         emitter.radialNormal = impactNormal;
+        emitter.onSurface = true;
+        emitter.surfacePoint = pos;
+        emitter.surfaceNormal = impactNormal;
         emitter.delay = effectDelay;
         emitter.age = -effectDelay;
         if (effectLifetime > 0.0f) {
@@ -6931,6 +6934,9 @@ void World::spawnExplosionData(const V12::DecodedDataBlock* explosion, uint32_t 
                 EffectShockwave shockwave;
                 shockwave.pos = effectOrigin;
                 shockwave.data = shockwaveBlock->shockwave;
+                shockwave.onSurface = true;
+                shockwave.surfacePoint = pos;
+                shockwave.surfaceNormal = impactNormal;
                 const float delay = (float)shockwave.data.delayMS +
                     (float)random.intInclusive(shockwave.data.delayVariance);
                 shockwave.age = -(effectDelay + std::max(0.0f, delay / 1000.0f));
@@ -7957,9 +7963,9 @@ void World::renderParticles() {
         }
         // Half of the shape lies inside the surface that was hit; that surface
         // must not hide it, while anything standing on it still does.
-        constexpr float SurfaceClearance = 0.3f;
         const Point3F& n = instance.normal;
-        const float surface = n.x * instance.pos.x + n.y * instance.pos.y + n.z * instance.pos.z + SurfaceClearance;
+        const float surface = n.x * instance.pos.x + n.y * instance.pos.y + n.z * instance.pos.z +
+                              Renderer::SurfaceClearance;
         if (debrisShader) {
             debrisShader->setUniform("uOnSurface", ColorF{n.x, n.y, n.z, surface});
             debrisShader->setUniform("uOnSurfaceEye",
@@ -8004,6 +8010,7 @@ void World::renderParticles() {
         r.drawSprite(p.pos, p.size, p.color);
     }
     for (const auto& emitter : effectEmitters) {
+        if (emitter.onSurface) r.setSpriteSurface(emitter.surfacePoint, emitter.surfaceNormal);
         for (const auto& p : emitter.particles) {
             if (p.active) {
                 // Oriented particles lie along their direction; billboards
@@ -8014,6 +8021,7 @@ void World::renderParticles() {
                     r.drawSprite(p.pos, p.size, p.color, p.texture, p.additive, p.spin * Math::PI / 180.0f);
             }
         }
+        if (emitter.onSurface) r.clearSpriteSurface();
     }
     for (const auto& shockwave : effectShockwaves) {
         if (shockwave.age < 0.0f) continue;
@@ -8038,10 +8046,9 @@ void World::renderParticles() {
                              getHeight(shockwaveCenter.x, shockwaveCenter.z - eps);
             shockwaveNormal = {hx * -0.5f, 1.0f, hz * -0.5f};
         }
-        const uint32_t texture = shockwave.data.mapToTerrain && shockwave.mapTexture != UINT32_MAX
-            ? shockwave.mapTexture : shockwave.texture;
+        if (shockwave.onSurface) r.setSpriteSurface(shockwave.surfacePoint, shockwave.surfaceNormal);
         r.drawShockwaveRing(shockwaveCenter, shockwave.radius, shockwave.data.width,
-                            shockwave.data.height, segments, texture, color,
+                            shockwave.data.height, segments, shockwave.texture, color,
                              shockwave.data.texWrap, true, shockwave.data.renderBottom,
                              shockwaveNormal);
         if (shockwave.drawMapTexture && shockwave.mapTexture != UINT32_MAX) {
@@ -8053,6 +8060,7 @@ void World::renderParticles() {
                                 shockwave.data.texWrap, false,
                                 shockwave.data.renderBottom, shockwaveNormal);
         }
+        if (shockwave.onSurface) r.clearSpriteSurface();
     }
     auto* lightningScript=Engine::instance().script().ts();
     const bool modernStorm=lightningScript &&
